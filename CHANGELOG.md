@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- JOC: the 7.X and 5.X + 2 downmix configurations (the sixth and
+  seventh downmix channel come from the dependent substream).
+- OAMD: `extended_object_element` (extended-precision positions, object
+  divergence — parsed, divergence not applied), object distance (an
+  object outside the room is rendered at the room boundary).
+- A frame of an object stream whose metadata is damaged or missing
+  keeps the objects where they are instead of dropping to the channel
+  bed.
+- Examples: `decode_pcm` (any option of the registry decoder, raw F32
+  out), `joc_inspect` (object-audio carriage, parse residue, object
+  list and trajectories, level per object and per speaker over time),
+  `pcm_compare` (alignment / gain / correlation / per-frame difference
+  of two decodes); `eac3_dump` prints coding-tool statistics.
+- Tests: complete object-audio streams built with this crate's encoder
+  (`tests/joc_stream.rs`); checks on a local professionally encoded
+  stream named by `OXIDEAV_AC3_LOCAL_JOC` (`tests/joc_local_stream.rs`).
+
 - Decoder: **syncframe reassembly across packet boundaries**. The
   registry decoders treat their input as a byte stream: a packet may
   hold several syncframes, a fraction of one, or begin in the middle of
@@ -92,6 +109,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EcplParams`, `SpxParams` and the four `Eac3*` metadata records.
 
 ### Fixed
+
+- E-AC-3 object audio (JOC / OAMD, ETSI TS 103 420): **a professionally
+  encoded stream now renders its objects** (issue #20). Its OAMD trim
+  element carries a reserved `warp_mode`; the parser rejected the whole
+  payload for it on every frame, and the decoder fell back to placing
+  the 5.1 downmix in the first six channels of the selected layout,
+  leaving the others silent. The trim element (and reserved values in
+  the zone-constraint, object-size and alternate-data fields) no longer
+  rejects a payload; unknown OAMD elements are skipped by their length.
+- OAMD: bed objects are listed `L, R, C, LFE, Ls, Rs, …` (clause
+  5.2.1.4), not from array element 0 upwards — a bed program had its
+  channels on the wrong speakers.
+- OAMD timing: an update block may start anywhere in a frame and its
+  ramp may run into the next frame (clause 5.3.2); both were refused.
+  Object properties now live on a continuous sample clock.
+- JOC: a stream joined in its middle (`joc_seq_count` never 0) renders;
+  it was refused until a frame with count 0 appeared.
+- JOC downmix configurations 3 and 4 ("with 90 degree phase shift"):
+  the surround pair is rotated back by a quarter cycle before the
+  reconstruction matrix. Observed behaviour of a professionally encoded
+  stream, not specified text — see the README.
+- Layout panner: the surround pair sits at its Table B.10 depth in
+  every layout (it was moved to the back wall in layouts without a back
+  pair, which pulled mid-room objects towards the front speakers).
+- EMDF: a container followed by other data in the skip field is
+  accepted; payload-configuration fields that decoding does not depend
+  on are no longer enforced.
 
 - E-AC-3 decoder: an access unit with **more than one independent
   substream** (a second program — e.g. an audio-description service —
@@ -204,6 +248,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spectral holes in coupled high bands at low rates (#13).
 
 ### Changed
+
+- JOC rendering is 4× faster (7.1.4: 30 → 122 × real time for 15
+  objects; a real 5.1 + JOC stream decoded to 7.1.4: 50 → 196): the QMF
+  bank uses a 64-point FFT, matrix interpolation is evaluated per time
+  slot, objects are mixed into planar buffers. Rendered output changes
+  at single-precision rounding.
+- The stereo object layout uses the same panner as the other layouts.
 
 - Decoder throughput, output bit-identical (41 of 42 comparison
   streams hash the same as before the round; the 42nd is the

@@ -263,7 +263,8 @@ slice of §5..§7 (base AC-3) or §E (E-AC-3):
   full-step 32-bit xorshift with a multiplicative output mix — values
   uniform in ±0.707, uncorrelated at every lag, steady from block to
   block (pinned by `dither_values_are_uniform_and_uncorrelated`).
-- **Opt-in JOC object presentation** parses EC-3 Extension Type A
+- **Opt-in JOC object presentation** (validated on one professionally
+  encoded stream, see "JOC object rendering") parses EC-3 Extension Type A
   and EMDF metadata from declared E-AC-3 skip fields, reconstructs up to
   16 object signals with the TS 103 420 sparse/QMF pipeline, applies
   dynamic OAMD updates, and renders the objects to a **caller-selected
@@ -597,19 +598,60 @@ let decoder = registry.first_decoder(&params)?;
 
 With a multichannel layout the decoder **always** outputs that layout
 (`Decoder::output_params` reports the channel count and channel layout;
-S16 or F32 as usual): frames with valid 5.X JOC/OAMD metadata are
-rendered from the reconstructed objects, and every other frame — a
-stream without object metadata, a malformed or unsupported
-presentation, plain AC-3 — has its coded channels (dependent-substream
-extensions included) routed to their own speakers, so the output shape
-never changes mid-stream. `joc_layout = stereo` is the historical
+S16 or F32 as usual): frames with JOC/OAMD metadata are rendered from
+the reconstructed objects, and every other frame — a stream without
+object metadata, an unsupported presentation, plain AC-3 — has its
+coded channels (dependent-substream extensions included) routed to
+their own speakers, so the output shape never changes mid-stream.
+Without the option the stream decodes as its coded channels (the 5.1 or
+7.1 downmix): the object presentation is never selected implicitly.
+`joc_layout = stereo` is the historical
 `decoder::make_eac3_decoder_with_joc` behaviour: objects are rendered
 when the caller asks for two channels and the §7.8 downmix is the
 fallback. Stereo, 5.1 and 7.1 are described with the matching
 `oxideav-core` `ChannelLayout`; core has no layout with height or wide
 speakers yet, so the others report `ChannelLayout::DiscreteN(n)` and
 [`JocLayout::speakers`] gives the per-slot speaker
-([`JocSpeaker::channel_position`] where core has the position).
+([`JocSpeaker::channel_position`] where core has the position). The
+rendered output runs 577 samples (the filter-bank pair) behind the
+channel-based decode.
+
+From the command line:
+
+```text
+cargo run --release --example decode_pcm -- in.ec3 out.f32 joc_layout=7.1.4
+cargo run --release --example joc_inspect -- in.ec3 7.1.4
+```
+
+`decode_pcm` writes raw interleaved 32-bit float PCM in the layout's
+channel order; `joc_inspect` reports what the stream carries (see
+"Validation" below).
+
+**The decode chain** (TS 103 420 clause 4.3):
+
+1. the EMDF container (TS 102 366 Annex H) is taken from the skip field
+   of the substream that signals the extension in `addbsi` (clause 8.3)
+   — the last dependent substream when there is one (clause 8.2) — and
+   its OAMD (payload 11) and JOC (payload 14) payloads are parsed;
+2. the downmix channels go through the 64-band complex filter bank
+   (clause 7.2); the JOC side information — sparse or dense, 96 or 192
+   steps, 1 to 23 parameter bands, one or two data points, smooth or
+   steep (clauses 6.6.2 to 6.6.5) — gives a reconstruction matrix per
+   time slot and subband, and each object is the matrix-weighted sum of
+   the downmix channels (clause 6.6.6), brought back to the time domain
+   by the synthesis bank (clause 7.3). **The specification has no
+   decorrelator**: an object is a linear combination of the downmix
+   channels and nothing else. The 5.X, 7.X and 5.X + 2 downmix
+   configurations (Table 47) are decoded; the seven-channel ones take
+   their sixth and seventh channel from the dependent substream;
+3. OAMD gives each object's properties per update block: position
+   (with the extended-precision terms), size, gain, channel lock, zone
+   constraints, distance, and the bed / dynamic program assignment.
+   Update blocks are placed on a continuous sample clock
+   (`start_sample`, `ramp_duration`, clause 5.3.2); a ramp may start
+   anywhere in a frame and run into the next;
+4. the renderer pans every object to the layout and adds the bypassed
+   LFE channel.
 
 **What comes from the specification and what does not.** TS 103 420
 defines the object properties and the geometry they live in — the
@@ -619,42 +661,105 @@ assignment (Table A.7), the zone-constraint codes (Tables 20 / 21) and
 the bed-channel assignment (Tables 12 / 13) — and stops at the decoder
 interface: how objects become speaker feeds is left to the renderer.
 The panning law here is therefore **this crate's own design**, a
-layered equal-power balance panner:
+layered equal-power balance panner, the same for every layout:
 
 - speakers are grouped into the listener-plane layer and the top
   layer, each layer into rows of equal depth, each row ordered left to
-  right (positions per Table B.10; without a back pair the surround
-  pair takes the back wall, as Table A.7 note 2 counts it as the back
-  zone there);
+  right, at their Table B.10 positions (the surround pair at mid depth
+  in every layout; a source behind the rearmost row is held on it);
 - a point object is panned with a sine/cosine law between the layers
   by its height, between the two rows bracketing its depth, and between
-  the two speakers bracketing its left/right position — the squared
-  gains always sum to one; a layout without a top layer keeps the
-  object in the listener plane;
+  the two speakers bracketing its left/right position. **Normalisation:
+  the squared gains of an object always sum to one**, times the
+  object's own gain — level is preserved in every layout; a layout
+  without a top layer keeps the object in the listener plane, and
+  stereo is the one-row case (left/right by the X coordinate);
 - object **size** averages the power of up to 3 × 3 × 3 point sources
   across the object's extent; **channel lock** sends the object to the
   single nearest speaker; **zone constraints** (and the elevation flag)
   remove speakers before panning (a speaker stays when at least one of
   its zones is included; a constraint that would silence the layout is
-  ignored);
+  ignored); an object **outside the room** (distance signalled) is
+  heard from the point where its ray from the room centre leaves the
+  room (clause 5.2.1.2, figure 3);
 - **bed objects** (speaker-anchored) play from their own speaker when
   the layout has it and are panned at that speaker's position
-  otherwise; the LFE is bypassed to the LFE channel;
-- gains follow the OAMD update ramps, evaluated on a 32-sample grid and
-  interpolated linearly in between, delayed with the QMF latency.
+  otherwise; the LFE is bypassed to the LFE channel (stereo: added to
+  both sides at half amplitude);
+- positions, sizes and gains are interpolated linearly over each
+  update block's ramp; the speaker gains are evaluated once per
+  64-sample time slot and run linearly in between;
+- a frame whose OAMD payload cannot be used keeps the objects where
+  they are, and a frame without metadata (damaged, concealed) is
+  rendered with the matrices of the frame before.
 
-The stereo renderer keeps its original law (left/right pan by the X
-coordinate, width spreading toward both speakers) and now also accepts
-bed programs. Not rendered: intermediate-spatial-format objects (the
-standard gives their ring geometry no coordinates — such a program
-takes the channel route), screen-anchored scaling (treated as room
-coordinates; no screen size is known to the decoder), object
-divergence and trim, and the 7.X / 5.X + 2 JOC downmix configurations.
-No JOC bitstream is available to this project, so the renderer is
-validated on synthetic JOC/OAMD metadata (unit tests next to the
-renderer: speaker-exact placement, unit power across the room, ramps
-without discontinuities, bed identity, zone / lock / extent behaviour)
-and the layout contract on encoder-made streams (`tests/joc_layout.rs`).
+Not rendered: intermediate-spatial-format objects (the standard gives
+their ring geometry no coordinates — such a program takes the channel
+route), screen-anchored scaling (treated as room coordinates; no screen
+size is known to the decoder), object divergence (parsed, not applied),
+`joc_clipgain` (parsed; the specification gives it no decoder-side
+use), and trim: the per-configuration trim values of the custom trim
+mode are not read (docs gap: the syntax loops over a `NUM_TRIM_CONFIGS`
+the specification does not define), and no trim or warp is applied.
+The EMDF protection bits are not verified (the keyed algorithm is not
+public).
+
+**One behaviour is taken from an observed stream, not from the text.**
+`joc_dmx_config_idx` 3 and 4 are downmixes "with 90 degree phase shift"
+(Table 47); the specification says nothing else about the shift. On a
+professionally encoded configuration-3 stream the surround pair leads
+the front channels by a quarter cycle in every subband, and the
+transmitted matrices only make sense for channels that are in phase.
+The decoder therefore rotates the surround pair back by a quarter cycle
+in the filter-bank domain before the matrix. With it, the level of a
+reconstructed object against a downmix channel is flat across the
+twelve parameter bands to 0.1 dB (2 dB of band-to-band variation
+without it). In the lowest subband (below about 190 Hz) the rotation is
+only approximately a phase shift.
+
+#### Validation
+
+*Tool-free, in CI.* `tests/joc_stream.rs` builds complete object-audio
+streams with this crate's own encoder (which carries caller-supplied
+`addbsi` and skip-field bytes) and container / OAMD / JOC payloads
+assembled from the specification's syntax: two objects and an LFE in a
+5.1 downmix rendered to stereo, 5.1, 5.1.2, 5.1.4, 7.1.4 and 9.1.6
+(each object's power on the expected speakers, before and after a
+move), the registry option against the typed option, `output_params`,
+a 7.1 program with the container in the dependent syncframe, and a
+phase-shifted downmix. Unit tests next to the parsers and the renderer
+cover the sparse and dense side information in both quantizers, the
+OAMD elements, ramps across the frame boundary, joining a stream in its
+middle, held metadata, speaker-exact placement, unit power across the
+room, and corrupted payloads.
+
+*One professionally encoded stream* — a publicly distributed vendor
+test signal (E-AC-3 5.1 at 640 kb/s with JOC, 1000 syncframes, 32 s;
+not redistributable, not in the repository). `OXIDEAV_AC3_LOCAL_JOC=<file>
+cargo test --release --test joc_local_stream` and `joc_inspect` on it
+give:
+
+| | |
+| --- | --- |
+| access units with an EMDF container, OAMD and JOC parsed | 1000 / 1000 |
+| JOC payload residue | 0 to 7 padding bits on every frame, all zero |
+| OAMD object-element residue | 3 padding bits on every frame |
+| JOC configuration | 15 objects from 5 channels, `joc_dmx_config_idx` 3, 12 parameter bands; 13 275 object-frames smooth, 1 725 steep, one data point each |
+| OAMD program | 1 LFE + 15 dynamic objects; one update block per frame at sample 0 with a 1536-sample ramp; trim element with a reserved `warp_mode` |
+| objects ever louder than −70 dBFS | 2 of 15: object 0 fixed at the front centre (114 frames, at the start and the end), object 1 circling the room three times while descending from the ceiling to the listener plane (760 frames) |
+| frames rendered, each of the 8 layouts | 1000 / 1000 |
+| power on the speakers against power of the objects | within 0.01 dB in every layout |
+| frames with one object overhead / in the listener plane / on the front centre landing on the top speakers / none of them / the centre speaker | 71 / 201 / 89 of 71 / 201 / 89 (5.1.4, 7.1.4, 9.1.6) |
+
+Before this validation the stream decoded to its 5.1 downmix placed in
+the first six channels of the layout and silence in the rest: the OAMD
+parser rejected the payload over the trim element's reserved
+`warp_mode`, on every frame. That one stream uses a small part of the
+syntax (no sparse coding, no second data point, no bed, no size, lock,
+zones, distance or divergence, a single 5.X configuration); everything
+else is validated on synthetic payloads only. No reference renderer was
+available: speaker placement is checked against the object positions
+the stream itself carries, not against another decoder's output.
 
 ### Elementary-stream container (`.ac3` / `.eac3` / `.ec3`)
 
@@ -739,6 +844,80 @@ concealed frames.
 §7.10.1 CRC-16 (poly 0x8005), shared between the encoder (forward
 generation, augmented form for crc2) and the opt-in decoder residue
 check.
+
+## Outside streams: what has and has not been compared
+
+Three kinds of streams this crate did not make have been decoded and
+compared, channel by channel, with a black-box decoder
+(`ffmpeg -i in -f f32le -c:a pcm_f32le ref.f32`; ours through
+`examples/decode_pcm`; `examples/pcm_compare` aligns and scores).
+
+**One professionally encoded E-AC-3 stream** (the vendor test signal of
+the JOC section: 5.1 at 640 kb/s, 1000 syncframes). Its 5.1 core:
+
+| | |
+| --- | --- |
+| frames decoded / concealed / rejected | 1000 / 0 / 0 |
+| alignment | lag 0 on every channel |
+| level difference | 0.000 dB on every channel |
+| correlation | ≥ 0.999999 on every channel |
+| difference, whole stream | 58.8 to 61.9 dB below the signal (S16 gate: 88.7 to 91.8 dB PSNR, 2 to 5 dB under the stream's own dither ceiling) |
+| channel-frames below 20 dB signal-to-difference (signal above −80 dBFS) | 8 of 5000: seven fade tails of the centre channel (signal near −74 dBFS, difference at the −89 dBFS dither floor) and one block-switching frame (below) |
+
+Coding tools the stream uses (`examples/eac3_dump`): one independent
+substream, six blocks, frame-level exponent strategies (`expstre = 0`),
+explicit bit-allocation parameters in 586 frames, a skip field in every
+frame, **2 block-switched channel-blocks** and 4 undithered ones out of
+30 000. It uses **no** coupling, enhanced coupling, spectral extension,
+adaptive hybrid transform, transient pre-noise processing, rematrixing,
+delta bit allocation or dependent substream. So this stream confirms
+the base transform path, frame-level exponent strategies and
+block switching on a professional encoder's output — and says nothing
+about the tools a low-rate broadcast stream relies on.
+
+The one disagreement that is not dither is in the first of the two
+blocks in which the centre channel switches to short transforms while
+the others do not (frame 105): the black-box decoder's output has
+energy at −69.5 dBFS in the *right* channel, which is silent in every
+other block around it and whose coded data is empty there, and its
+centre channel differs from ours by the same amount. This is read as
+the other decoder's behaviour, not a defect here (the same disagreement
+was seen on this crate's own streams earlier). One difference is
+unexplained: on channels that carry only dither, the black-box
+decoder's noise floor is −121 dBFS and ours −131 dBFS (the A/52 §7.3.4
+dither on maximum exponents); both are far below a 16-bit LSB.
+
+**Black-box-encoder streams, in CI when the tool is present**
+(`tests/eac3_decode_ffmpeg.rs`): the 135-stream programme matrix (459
+channels) passes — lag-aligned, each channel at ≥ 50 dB or within 6 dB
+of the stream's own decoder-private noise ceiling, no dropout.
+
+**A wider one-off matrix** (r497, 264 streams, 876 channels above
+−70 dBFS): AC-3 and E-AC-3; mono, stereo, 2.1, 3.0, 4.0, 5.0, 5.1;
+48 / 44.1 / 32 kHz; 64 to 640 kb/s; music-, speech- and
+transient-shaped material; coupling on / off / start band 1 and 15,
+rematrixing off, dialogue-normalisation and Dolby Surround flags. All
+264 decode with the right channel count, lag 0 and a level within
+0.01 dB. 253 pass a fixed criterion (correlation ≥ 0.98 on every
+channel); the 11 that do not are all the noise-gated "speech" material
+at mid rates (correlation 0.92 to 0.98), where most bins are
+zero-mantissa bins filled with each decoder's own dither. Six of them
+were re-run through the noise-ceiling gate: each sits within 0.3 dB of
+the ceiling (33.7 vs 33.9 dB, 39.4 vs 39.6 dB, …), i.e. the two
+decoders differ exactly as this decoder differs from itself under
+another dither seed. The other five (four AC-3 mono, one E-AC-3 2.1)
+have the same signature and were not re-run through that gate.
+
+**Not compared with any outside stream:** enhanced coupling, the
+adaptive hybrid transform, transient pre-noise processing and
+fractional (1/2/3-block) frames — the black-box encoder does not
+produce them, and no professionally encoded stream using them was
+available; they are validated on this crate's own encoder output with
+the black-box decoder as the reference. Spectral extension and standard
+coupling from a professional encoder at broadcast rates (the issue #13
+stream class), dependent substreams from an outside encoder, and
+multi-programme streams have likewise not been compared. The capture
+of issue #13 itself has never been available here.
 
 ## Conformance corpus
 
@@ -978,9 +1157,43 @@ same summation order):
   evaluates each pan stage once per coordinate of the extent grid.
 
 Remaining headroom is structural and would change output bits: the
-forward MDCT and the JOC QMF bank are still direct-form `O(N²)`
-(an FFT-based form rounds differently), and the cadence election still
-runs the allocator on every candidate run.
+forward MDCT is still direct-form `O(N²)` (an FFT-based form rounds
+differently; the JOC QMF bank took that step in r497, below), and the
+cadence election still runs the allocator on every candidate run.
+
+**r497 object-rendering pass** — `examples/throughput` (15 moving
+objects with size + LFE) and the registry decoder on the professionally
+encoded 5.1 + JOC stream (`examples/decode_pcm`, 32 s, F32 output),
+single thread, Apple M5 Max, rustc 1.98, before → after measured
+back to back:
+
+| stage (× real time) | before | after |
+| --- | ---: | ---: |
+| JOC render, 15 objects + LFE → stereo | 36 | 144 |
+| JOC render → 5.1 | 34 | 140 |
+| JOC render → 7.1.4 | 30 | 122 |
+| JOC render → 9.1.6 | 30 | 114 |
+| 5.1 + JOC stream → 7.1.4 (decode + render) | 50 | 196 |
+| 5.1 + JOC stream, core 5.1 only | 395 | 395 |
+
+(On a quieter machine the last two rows read 240 and 520.) The core
+decode was not touched. What changed in the renderer:
+
+- **QMF bank**: the 64 × 128 analysis and synthesis modulations are one
+  64-point complex FFT each instead of a matrix product (the reduction
+  is derived in `joc_qmf.rs`; a test holds both against the matrix
+  products of TS 103 420 clauses 7.2 / 7.3 at 2 × 10⁻⁶), and the filter
+  states slide through a longer buffer instead of being shifted every
+  time slot;
+- **matrix interpolation**: a frame keeps each row's start and data
+  points and evaluates one time slot on request; it used to tabulate
+  objects × 24 × channels × 64 coefficients per frame;
+- **mix**: speaker gains per 64-sample time slot, objects summed into
+  planar speaker buffers and interleaved once; the per-sample gain
+  delay line is gone (gains are computed on the delayed timeline).
+
+The FFT form rounds differently from the matrix product: object
+essences differ at 10⁻⁷ (against a 0.31 peak, on the real stream).
 
 **r489 decoder pass** — same example, 10 s of programme, decode stages
 repeated 10 times, single thread, Apple M5 Max, rustc 1.98. The
