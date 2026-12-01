@@ -42,8 +42,6 @@ use std::{f32::consts::FRAC_PI_2, fmt, str::FromStr};
 
 use oxideav_core::{ChannelLayout, ChannelPosition};
 
-use super::oamd::OamdObjectState;
-
 /// Most speakers any [`JocLayout`] carries (9.1.6).
 pub(super) const MAX_LAYOUT_CHANNELS: usize = 16;
 
@@ -495,27 +493,6 @@ impl PanSource {
             channel_lock: false,
         }
     }
-
-    /// The properties of an OAMD ramp at `alpha` between two states:
-    /// coordinates and size are interpolated, the discrete properties
-    /// switch at the ramp's midpoint.
-    pub(super) fn interpolated(from: &OamdObjectState, to: &OamdObjectState, alpha: f32) -> Self {
-        let lerp3 = |a: [f32; 3], b: [f32; 3]| {
-            [
-                a[0] + (b[0] - a[0]) * alpha,
-                a[1] + (b[1] - a[1]) * alpha,
-                a[2] + (b[2] - a[2]) * alpha,
-            ]
-        };
-        let discrete = if alpha >= 0.5 { to } else { from };
-        Self {
-            position: lerp3(from.position, to.position),
-            size: lerp3(from.size, to.size),
-            zone_constraints: discrete.zone_constraints,
-            elevation_enabled: discrete.elevation_enabled,
-            channel_lock: discrete.channel_lock,
-        }
-    }
 }
 
 impl Panner {
@@ -527,18 +504,10 @@ impl Panner {
                 lfe_channel = Some(channel);
                 continue;
             }
-            let mut position = speaker.room_position();
-            // Without a back pair the surround pair is the rearmost row:
-            // it takes the back wall so the front/back pan uses the whole
-            // room depth (Table A.7 note 2 likewise counts it as Back).
-            if matches!(
-                speaker,
-                JocSpeaker::LeftSurround | JocSpeaker::RightSurround
-            ) && !layout.has_back_pair()
-                && layout != JocLayout::Stereo
-            {
-                position[1] = 1.0;
-            }
+            // Table B.10 positions: the surround pair sits at mid depth
+            // in every layout. Without a back pair it is the rearmost
+            // row, and a source behind it is held there.
+            let position = speaker.room_position();
             speakers.push(PannedSpeaker {
                 channel,
                 position,

@@ -18,6 +18,7 @@ const MAX_OAMD_ELEMENTS: usize = 31;
 const MAX_VARIABLE_BITS_GROUPS: usize = 4;
 const OBJECT_ELEMENT_ID: u8 = 1;
 const TRIM_ELEMENT_ID: u8 = 2;
+const EXTENDED_OBJECT_ELEMENT_ID: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OamdObjectKind {
@@ -48,6 +49,17 @@ pub(super) struct OamdObjectState {
     pub(super) zone_constraints: u8,
     pub(super) elevation_enabled: bool,
     pub(super) raw_position: [i16; 3],
+    /// Extended-precision position terms (`ext_prec_pos3D_*`, fifths of
+    /// a standard-precision step; Tables 44 to 46).
+    pub(super) fine_position: [i8; 3],
+    /// `distance_factor` (Table 15; infinity for `b_object_at_infinity`)
+    /// when `b_object_distance_specified`: the object lies outside the
+    /// room, on the ray from the room centre through `position`.
+    pub(super) distance: Option<f32>,
+    /// `screen_factor` and `depth_factor` of a screen-anchored object.
+    pub(super) screen_factors: Option<(f32, f32)>,
+    /// `object_divergence` (clause 5.2.7), 0 when none is signalled.
+    pub(super) divergence: f32,
 }
 
 impl OamdObjectState {
@@ -71,7 +83,55 @@ impl OamdObjectState {
             zone_constraints: 0,
             elevation_enabled: true,
             raw_position: [31, 31, 0],
+            fine_position: [0; 3],
+            distance: None,
+            screen_factors: None,
+            divergence: 0.0,
         }
+    }
+
+    /// The position the object is rendered at inside the room. An
+    /// object placed outside the room (clause 5.2.1.2, figure 3) is
+    /// heard from the point where the ray from the room centre through
+    /// its coded position leaves the room.
+    pub(super) fn room_position(&self) -> [f32; 3] {
+        if self.distance.is_none() {
+            return self.position;
+        }
+        const CENTRE: [f32; 3] = [0.5, 0.5, 0.0];
+        let direction = [
+            self.position[0] - CENTRE[0],
+            self.position[1] - CENTRE[1],
+            self.position[2] - CENTRE[2],
+        ];
+        // Largest step along the ray that stays inside x, y in 0..=1 and
+        // z in -1..=1.
+        let mut reach = f32::INFINITY;
+        for (axis, &step) in direction.iter().enumerate() {
+            if step.abs() > 1.0e-6 {
+                let half_extent = if axis == 2 { 1.0 } else { 0.5 };
+                reach = reach.min(half_extent / step.abs());
+            }
+        }
+        if !reach.is_finite() {
+            return self.position;
+        }
+        [
+            CENTRE[0] + direction[0] * reach,
+            CENTRE[1] + direction[1] * reach,
+            CENTRE[2] + direction[2] * reach,
+        ]
+    }
+
+    /// Recompute `position` from the standard- and extended-precision
+    /// terms (clauses 5.6.1.1.8 to 5.6.1.1.14).
+    fn update_position(&mut self) {
+        let fine = |axis: usize, scale: f32| f32::from(self.fine_position[axis]) / (scale * 5.0);
+        self.position = [
+            (f32::from(self.raw_position[0]) / 62.0 + fine(0, 62.0)).clamp(0.0, 1.0),
+            (f32::from(self.raw_position[1]) / 62.0 + fine(1, 62.0)).clamp(0.0, 1.0),
+            (f32::from(self.raw_position[2]) / 15.0 + fine(2, 15.0)).clamp(-1.0, 1.0),
+        ];
     }
 
     pub(super) fn linear_gain(&self) -> f32 {
@@ -101,9 +161,75 @@ pub struct OamdFrame {
     pub(super) labels: Vec<Option<JocSpeaker>>,
     pub(super) starting_objects: Vec<OamdObjectState>,
     pub(super) updates: Vec<OamdUpdateBlock>,
+    /// `warp_mode` of the trim element, when one was sent.
+    pub(super) warp_mode: Option<u8>,
+    /// `global_trim_mode` of the trim element, when one was sent.
+    pub(super) global_trim_mode: Option<u8>,
+    /// Bits left unread in the object element (0..=7 on a well-formed
+    /// payload: its zero padding).
+    pub(super) object_element_residue: usize,
+}
+
+/// A plain copy of one object's properties at one update, for
+/// inspection tools.
+#[derive(Clone, Debug, PartialEq)]
+#[doc(hidden)]
+pub struct ObjectSnapshot {
+    /// `"lfe"`, `"bed"`, `"isf"` or `"dynamic"`.
+    pub kind: &'static str,
+    /// Speaker label of a bed object.
+    pub label: Option<JocSpeaker>,
+    pub active: bool,
+    /// `None` is minus infinity.
+    pub gain_db: Option<f32>,
+    pub position: [f32; 3],
+    pub size: [f32; 3],
+    pub channel_lock: bool,
+    pub zone_constraints: u8,
+    pub elevation_enabled: bool,
 }
 
 impl OamdFrame {
+    /// Number of update blocks of the frame.
+    #[doc(hidden)]
+    pub fn update_count(&self) -> usize {
+        self.updates.len()
+    }
+
+    /// `(start_sample, ramp_duration)` of update block `update`.
+    #[doc(hidden)]
+    pub fn update_timing(&self, update: usize) -> (u16, u16) {
+        let timing = self.updates[update].timing;
+        (timing.start_sample, timing.ramp_duration)
+    }
+
+    /// The objects as update block `update` leaves them.
+    #[doc(hidden)]
+    pub fn snapshot(&self, update: usize) -> Vec<ObjectSnapshot> {
+        self.updates[update]
+            .objects
+            .iter()
+            .zip(&self.kinds)
+            .zip(&self.labels)
+            .map(|((state, kind), label)| ObjectSnapshot {
+                kind: match kind {
+                    OamdObjectKind::Lfe => "lfe",
+                    OamdObjectKind::Bed => "bed",
+                    OamdObjectKind::Isf => "isf",
+                    OamdObjectKind::Dynamic => "dynamic",
+                },
+                label: *label,
+                active: state.active,
+                gain_db: state.gain_db,
+                position: state.position,
+                size: state.size,
+                channel_lock: state.channel_lock,
+                zone_constraints: state.zone_constraints,
+                elevation_enabled: state.elevation_enabled,
+            })
+            .collect()
+    }
+
     pub(super) fn joc_object_indices(&self) -> impl Iterator<Item = usize> + '_ {
         self.kinds
             .iter()
@@ -201,12 +327,15 @@ impl OamdDecoder {
             return Err(OamdParseError::Limit("OAMD element count"));
         }
 
-        let mut starting_objects = if same_program {
+        let frame_start = if same_program {
             self.objects.clone()
         } else {
             default_objects()
         };
-        let mut parsed_updates = None;
+        let mut parsed: Option<ObjectElement> = None;
+        let mut warp_mode = None;
+        let mut global_trim_mode = None;
+        let mut object_element_residue = 0;
 
         for _ in 0..element_count {
             let element_id = bits.read(4, "OAMD element id")? as u8;
@@ -231,47 +360,44 @@ impl OamdDecoder {
                 position: bits.position,
                 limit: element_end,
             };
-            if alternate_data {
-                let alternate_id = element.read(4, "OAMD alternate-object-data id")?;
-                if alternate_id != 0 {
-                    return Err(OamdParseError::Unsupported(
-                        "OAMD alternate-object-data type",
-                    ));
-                }
+            bits.position = element_end;
+            // Table 27: only the default alternate-data type is defined;
+            // an element of any other type is skipped like an unknown
+            // element (every element is length-delimited).
+            if alternate_data && element.read(4, "OAMD alternate-object-data id")? != 0 {
+                continue;
             }
             let _discard_unknown = element.read_flag("OAMD discard-unknown-element flag")?;
 
             match element_id {
                 OBJECT_ELEMENT_ID => {
-                    if parsed_updates.is_some() {
+                    if parsed.is_some() {
                         return Err(OamdParseError::Invalid("duplicate OAMD object element"));
                     }
-                    let updates = parse_object_element(&mut element, &kinds, &starting_objects)?;
-                    starting_objects = updates
-                        .last()
-                        .map_or(starting_objects, |update| update.objects.clone());
-                    parsed_updates = Some(updates);
+                    parsed = Some(parse_object_element(&mut element, &kinds, &frame_start)?);
+                    object_element_residue = element.limit - element.position;
                 }
-                TRIM_ELEMENT_ID => parse_trim_element(&mut element, object_count)?,
-                _ => {
-                    // Unknown/reserved elements are explicitly length-delimited.
-                    element.position = element.limit;
+                // The trim and extended elements refine the rendering;
+                // a reserved value or a truncation inside one of them
+                // leaves the object properties as they are.
+                TRIM_ELEMENT_ID => {
+                    if let Ok((warp, global)) = parse_trim_element(&mut element) {
+                        warp_mode = Some(warp);
+                        global_trim_mode = Some(global);
+                    }
                 }
+                EXTENDED_OBJECT_ELEMENT_ID => {
+                    if let Some(object_element) = parsed.as_mut() {
+                        let _ = parse_extended_object_element(&mut element, &kinds, object_element);
+                    }
+                }
+                _ => {}
             }
-            if matches!(element_id, OBJECT_ELEMENT_ID | TRIM_ELEMENT_ID) {
-                element.consume_zero_padding("OAMD element padding")?;
-            }
-            bits.position = element_end;
         }
-        bits.consume_zero_padding("OAMD payload padding")?;
 
-        let updates =
-            parsed_updates.ok_or(OamdParseError::Invalid("missing OAMD object element"))?;
-        let frame_start = if same_program {
-            self.objects.clone()
-        } else {
-            default_objects()
-        };
+        let updates = parsed
+            .ok_or(OamdParseError::Invalid("missing OAMD object element"))?
+            .updates;
         self.objects = updates
             .last()
             .map_or(frame_start.clone(), |update| update.objects.clone());
@@ -283,6 +409,9 @@ impl OamdDecoder {
             labels,
             starting_objects: frame_start,
             updates,
+            warp_mode,
+            global_trim_mode,
+            object_element_residue,
         })
     }
 }
@@ -366,11 +495,13 @@ fn parse_program_assignment(
                 push_bed(&mut kinds, JocSpeaker::Lfe);
                 continue;
             }
-            // Tables 12 / 13: the labels are listed in array-element
-            // order starting with element 0.
+            // Tables 12 / 13 list the labels from the highest array
+            // index (the first transmitted bit) down, and the bed
+            // objects follow in that order: the clause 5.2.1.4 example
+            // of a 5.1 bed is (L, R, C, LFE, Ls, Rs).
             if bits.read_flag("OAMD standard-bed-assignment flag")? {
                 let assignment = bits.read(10, "OAMD standard-bed assignment")?;
-                for (index, speakers) in STANDARD_BED_LABELS.iter().enumerate() {
+                for (index, speakers) in STANDARD_BED_LABELS.iter().enumerate().rev() {
                     if assignment & (1 << index) != 0 {
                         for &speaker in *speakers {
                             push_bed(&mut kinds, speaker);
@@ -379,7 +510,7 @@ fn parse_program_assignment(
                 }
             } else {
                 let assignment = bits.read(17, "OAMD nonstandard-bed assignment")?;
-                for (index, &speaker) in NONSTANDARD_BED_LABELS.iter().enumerate() {
+                for (index, &speaker) in NONSTANDARD_BED_LABELS.iter().enumerate().rev() {
                     if assignment & (1 << index) != 0 {
                         push_bed(&mut kinds, speaker);
                     }
@@ -422,11 +553,20 @@ fn parse_program_assignment(
     Ok((kinds, labels))
 }
 
+/// The parsed object element: the update blocks and, per object and
+/// block, whether the object was signalled as not active (the extended
+/// element's syntax depends on it).
+struct ObjectElement {
+    updates: Vec<OamdUpdateBlock>,
+    /// `[object][block]`.
+    inactive: Vec<Vec<bool>>,
+}
+
 fn parse_object_element(
     bits: &mut BitCursor<'_>,
     kinds: &[OamdObjectKind],
     starting_objects: &[OamdObjectState],
-) -> Result<Vec<OamdUpdateBlock>, OamdParseError> {
+) -> Result<ObjectElement, OamdParseError> {
     let sample_offset = match bits.read(2, "OAMD sample-offset code")? {
         0 => 0,
         1 => [8_u16, 16, 18, 24][bits.read(2, "OAMD sample-offset index")? as usize],
@@ -459,10 +599,8 @@ fn parse_object_element(
     }
 
     if !bits.read_flag("OAMD reserved-data-not-present flag")? {
-        let reserved = bits.read(5, "OAMD object-element reserved data")?;
-        if reserved != 0 {
-            return Err(OamdParseError::Invalid("OAMD object-element reserved data"));
-        }
+        // Reserved: read and ignored.
+        let _reserved = bits.read(5, "OAMD object-element reserved data")?;
     }
 
     let mut updates: Vec<OamdUpdateBlock> = timings
@@ -472,6 +610,7 @@ fn parse_object_element(
             objects: starting_objects.to_vec(),
         })
         .collect();
+    let mut inactive_flags = vec![vec![false; block_count]; kinds.len()];
     let mut previous_object_gain = vec![Some(0.0_f32); block_count];
 
     for (object, &kind) in kinds.iter().enumerate() {
@@ -482,10 +621,16 @@ fn parse_object_element(
                 updates[block - 1].objects[object].clone()
             };
             let inactive = bits.read_flag("OAMD object-not-active flag")?;
+            inactive_flags[object][block] = inactive;
             if inactive {
+                // Both status indices are 0: the Table 28 and Table 29
+                // defaults.
                 state.active = false;
                 state.gain_db = None;
                 state.priority = 0.0;
+                if !kind.has_fixed_render_info() {
+                    reset_render_info(&mut state);
+                }
             } else {
                 state.active = true;
                 let basic_status = if block == 0 {
@@ -510,10 +655,21 @@ fn parse_object_element(
                 let bytes = bits.read(4, "OAMD additional-table-data size")? as usize + 1;
                 bits.skip(bytes * 8, "OAMD additional table data")?;
             }
+            // The extended-precision terms and the divergence belong to
+            // one update block: they are zero unless the extended
+            // element of this payload sets them.
+            if !kind.has_fixed_render_info() {
+                state.fine_position = [0; 3];
+                state.divergence = 0.0;
+                state.update_position();
+            }
             updates[block].objects[object] = state;
         }
     }
-    Ok(updates)
+    Ok(ObjectElement {
+        updates,
+        inactive: inactive_flags,
+    })
 }
 
 fn parse_basic_info(
@@ -561,6 +717,9 @@ fn parse_render_info(
     block: usize,
     state: &mut OamdObjectState,
 ) -> Result<(), OamdParseError> {
+    // Table 31: array element 3 (the first transmitted flag) announces
+    // the position, 2 the zone constraints, 1 the size, 0 the screen
+    // reference.
     let flags = match status {
         0 => {
             reset_render_info(state);
@@ -590,27 +749,30 @@ fn parse_render_info(
             let z = sign * bits.read(4, "OAMD position Z")? as i16;
             state.raw_position = [x.min(62), y.min(62), z.clamp(-15, 15)];
         }
-        state.position = [
-            f32::from(state.raw_position[0]) / 62.0,
-            f32::from(state.raw_position[1]) / 62.0,
-            f32::from(state.raw_position[2]) / 15.0,
-        ];
-        if bits.read_flag("OAMD object-distance-specified flag")?
-            && !bits.read_flag("OAMD object-at-infinity flag")?
-        {
-            let _distance = bits.read(4, "OAMD distance-factor index")?;
-        }
+        state.distance = if bits.read_flag("OAMD object-distance-specified flag")? {
+            Some(if bits.read_flag("OAMD object-at-infinity flag")? {
+                f32::INFINITY
+            } else {
+                // Table 15.
+                const DISTANCE_FACTORS: [f32; 16] = [
+                    1.1, 1.3, 1.6, 2.0, 2.5, 3.2, 4.0, 5.0, 6.3, 7.9, 10.0, 12.6, 15.8, 20.0, 25.1,
+                    50.1,
+                ];
+                DISTANCE_FACTORS[bits.read(4, "OAMD distance-factor index")? as usize]
+            })
+        } else {
+            None
+        };
     }
     if flags & 0b0100 != 0 {
-        state.zone_constraints = bits.read(3, "OAMD zone-constraints index")? as u8;
-        if state.zone_constraints > 5 {
-            return Err(OamdParseError::Invalid("OAMD zone-constraints index"));
-        }
+        // Table 20: indices 6 and 7 are reserved; they are kept as "no
+        // constraint".
+        let index = bits.read(3, "OAMD zone-constraints index")? as u8;
+        state.zone_constraints = if index > 5 { 0 } else { index };
         state.elevation_enabled = bits.read_flag("OAMD elevation-enabled flag")?;
     }
     if flags & 0b0010 != 0 {
         state.size = match bits.read(2, "OAMD object-size index")? {
-            0 => [0.0; 3],
             1 => {
                 let size = f32::from(bits.read(5, "OAMD object size")? as u8) / 31.0;
                 [size; 3]
@@ -620,15 +782,22 @@ fn parse_render_info(
                 f32::from(bits.read(5, "OAMD object depth")? as u8) / 31.0,
                 f32::from(bits.read(5, "OAMD object height")? as u8) / 31.0,
             ],
-            _ => return Err(OamdParseError::Invalid("OAMD object-size index")),
+            // 0 is a point object; 3 is reserved (Table 17) and carries
+            // no further bits.
+            _ => [0.0; 3],
         };
     }
     if flags & 1 != 0 {
         state.screen_reference = bits.read_flag("OAMD screen-reference flag")?;
-        if state.screen_reference {
-            let _screen_factor = bits.read(3, "OAMD screen factor")?;
-            let _depth_factor = bits.read(2, "OAMD depth-factor index")?;
-        }
+        state.screen_factors = if state.screen_reference {
+            let screen_factor = (bits.read(3, "OAMD screen factor")? as f32 + 1.0) / 8.0;
+            // Table 16.
+            let depth_factor =
+                [0.25_f32, 0.5, 1.0, 2.0][bits.read(2, "OAMD depth-factor index")? as usize];
+            Some((screen_factor, depth_factor))
+        } else {
+            None
+        };
     }
     state.channel_lock = bits.read_flag("OAMD object-snap flag")?;
     Ok(())
@@ -637,35 +806,101 @@ fn parse_render_info(
 fn reset_render_info(state: &mut OamdObjectState) {
     state.position = [0.5, 0.5, 0.0];
     state.raw_position = [31, 31, 0];
+    state.fine_position = [0; 3];
+    state.distance = None;
     state.size = [0.0; 3];
     state.zone_constraints = 0;
     state.elevation_enabled = true;
     state.screen_reference = false;
+    state.screen_factors = None;
     state.channel_lock = false;
 }
 
-fn parse_trim_element(bits: &mut BitCursor<'_>, object_count: usize) -> Result<(), OamdParseError> {
-    let warp_mode = bits.read(2, "OAMD trim warp mode")?;
-    if warp_mode > 1 {
-        return Err(OamdParseError::Invalid("OAMD trim warp mode"));
+/// `trim_element()` (clause 5.5.12): `(warp_mode, global_trim_mode)`.
+///
+/// The per-configuration trim values of `global_trim_mode == 2` are not
+/// read: the syntax loops over `NUM_TRIM_CONFIGS`, a constant TS 103 420
+/// does not define. The element is length-delimited, so the rest of the
+/// payload is unaffected.
+fn parse_trim_element(bits: &mut BitCursor<'_>) -> Result<(u8, u8), OamdParseError> {
+    let warp_mode = bits.read(2, "OAMD trim warp mode")? as u8;
+    let _reserved = bits.read(2, "OAMD trim reserved bits")?;
+    let global_mode = bits.read(2, "OAMD global-trim mode")? as u8;
+    Ok((warp_mode, global_mode))
+}
+
+/// `extended_object_element()` (clauses 5.5.13 to 5.5.15): object
+/// divergence and extended-precision positions, per object and update
+/// block. Only dynamic objects that are active in a block carry bits.
+fn parse_extended_object_element(
+    bits: &mut BitCursor<'_>,
+    kinds: &[OamdObjectKind],
+    element: &mut ObjectElement,
+) -> Result<(), OamdParseError> {
+    let blocks = element.updates.len();
+    if bits.read_flag("OAMD divergence-block flag")? {
+        for (object, &kind) in kinds.iter().enumerate() {
+            for block in 0..blocks {
+                let previous = if block == 0 {
+                    0.0
+                } else {
+                    element.updates[block - 1].objects[object].divergence
+                };
+                let mut divergence = 0.0;
+                if !element.inactive[object][block]
+                    && kind == OamdObjectKind::Dynamic
+                    && bits.read_flag("OAMD object-divergence flag")?
+                {
+                    divergence = match bits.read(2, "OAMD divergence mode")? {
+                        // Table 41.
+                        0 => [0.500_755_f32, 0.608_529, 0.704_833, 1.0]
+                            [bits.read(2, "OAMD divergence table index")? as usize],
+                        1 => previous,
+                        _ => DIVERGENCE_CODES[bits.read(6, "OAMD divergence code")? as usize],
+                    };
+                }
+                element.updates[block].objects[object].divergence = divergence;
+            }
+        }
     }
-    if bits.read(2, "OAMD trim reserved bits")? != 0 {
-        return Err(OamdParseError::Invalid("OAMD trim reserved bits"));
-    }
-    let global_mode = bits.read(2, "OAMD global-trim mode")?;
-    if global_mode == 2 {
-        return Err(OamdParseError::Unsupported(
-            "custom OAMD trim configuration",
-        ));
-    }
-    if global_mode == 3 {
-        return Err(OamdParseError::Invalid("OAMD global-trim mode"));
-    }
-    if bits.read_flag("OAMD per-object-trim-disable flag")? {
-        bits.skip(object_count, "OAMD per-object trim-disable flags")?;
+    if bits.read_flag("OAMD extended-precision-position-block flag")? {
+        for (object, &kind) in kinds.iter().enumerate() {
+            for block in 0..blocks {
+                if element.inactive[object][block]
+                    || kind != OamdObjectKind::Dynamic
+                    || !bits.read_flag("OAMD extended-precision-position flag")?
+                {
+                    continue;
+                }
+                // Table 43: element 2 (the first transmitted flag) is X.
+                let presence = bits.read(3, "OAMD extended-precision presence")?;
+                let state = &mut element.updates[block].objects[object];
+                for axis in 0..3 {
+                    if presence & (0b100 >> axis) != 0 {
+                        // Tables 44 to 46.
+                        state.fine_position[axis] = [1_i8, 2, -1, -2]
+                            [bits.read(2, "OAMD extended-precision term")? as usize];
+                    }
+                }
+                state.update_position();
+            }
+        }
     }
     Ok(())
 }
+
+/// Table 42: `object_divergence` by `object_div_code` (code 0 is
+/// reserved and kept as no divergence).
+const DIVERGENCE_CODES: [f32; 64] = [
+    0.0, 0.0, 0.004_026, 0.007_16, 0.012_731, 0.020_173, 0.028_485, 0.040_21, 0.050_582, 0.063_601,
+    0.079_914, 0.100_299, 0.125_666, 0.140_532, 0.157_027, 0.175_282, 0.195_417, 0.217_536,
+    0.241_718, 0.268_002, 0.296_377, 0.326_766, 0.359_017, 0.392_895, 0.428_081, 0.464_184,
+    0.500_755, 0.537_316, 0.573_389, 0.608_529, 0.642_346, 0.674_524, 0.704_833, 0.733_123,
+    0.759_32, 0.783_416, 0.805_451, 0.825_506, 0.843_686, 0.860_112, 0.874_914, 0.888_222,
+    0.900_168, 0.910_875, 0.920_461, 0.929_035, 0.936_698, 0.943_544, 0.949_656, 0.955_112,
+    0.959_98, 0.964_322, 0.968_195, 0.974_729, 0.979_923, 0.984_05, 0.987_33, 0.989_935, 0.992_874,
+    0.994_955, 0.996_817, 0.998_21, 0.998_993, 1.0,
+];
 
 fn read_signed(
     bits: &mut BitCursor<'_>,
@@ -754,15 +989,6 @@ impl<'a> BitCursor<'a> {
         self.position = end;
         Ok(())
     }
-
-    fn consume_zero_padding(&mut self, context: &'static str) -> Result<(), OamdParseError> {
-        while self.position < self.limit {
-            if self.read(1, context)? != 0 {
-                return Err(OamdParseError::Invalid(context));
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Synthetic OAMD payloads: the writer behind the unit tests of the
@@ -813,6 +1039,39 @@ pub mod synth {
         Bed { assignment: u32, objects: usize },
     }
 
+    /// Timing of the one update block of a test payload.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct TestTiming {
+        /// `sample_offset` (0..=31).
+        pub sample_offset: u32,
+        /// `block_offset_factor` (0..=63, units of 32 samples).
+        pub block_offset_factor: u32,
+        /// `ramp_duration_code` 0 = none, 1 = 512, 2 = 1536 samples; any
+        /// other value is sent as an explicit `ramp_duration_bits`
+        /// duration (0..=2047).
+        pub ramp: u32,
+    }
+
+    /// An element that follows the object element in a test payload.
+    #[derive(Clone, Debug)]
+    pub enum TestElement {
+        /// `trim_element()` with these `warp_mode` and
+        /// `global_trim_mode` codes and no per-object flags.
+        Trim {
+            warp_mode: u32,
+            global_trim_mode: u32,
+        },
+        /// `extended_object_element()`: per dynamic object, an optional
+        /// `object_div_code` and optional extended-precision codes
+        /// (`ext_prec_pos3D_X/Y/Z`, 0..=3 each).
+        Extended {
+            divergence: Vec<Option<u32>>,
+            fine_position: Vec<Option<[u32; 3]>>,
+        },
+        /// An element of any id with a raw body.
+        Raw { id: u32, body: Vec<u8> },
+    }
+
     /// A one-update-block payload: `fixed` objects without render
     /// information (LFE / bed) followed by `objects`, all ramping over
     /// `ramp_code` (0 = none, 1 = 512, 2 = 1536 samples).
@@ -822,6 +1081,26 @@ pub mod synth {
         objects: &[TestObject],
         ramp_code: u32,
     ) -> Vec<u8> {
+        payload_with(
+            program,
+            fixed,
+            objects,
+            TestTiming {
+                ramp: ramp_code.min(2),
+                ..TestTiming::default()
+            },
+            &[],
+        )
+    }
+
+    /// [`payload`] with explicit update timing and trailing elements.
+    pub fn payload_with(
+        program: TestProgram,
+        fixed: usize,
+        objects: &[TestObject],
+        timing: TestTiming,
+        elements: &[TestElement],
+    ) -> Vec<u8> {
         // The unescaped 5-bit count fields carry at most 31 objects.
         let fixed = fixed.min(31);
         let objects = &objects[..objects.len().min(31 - fixed)];
@@ -829,10 +1108,21 @@ pub mod synth {
             return Vec::new();
         }
         let mut object = TestBitWriter::default();
-        object.write(0, 2); // sample offset zero
+        if timing.sample_offset == 0 {
+            object.write(0, 2); // sample offset zero
+        } else {
+            object.write(2, 2);
+            object.write(timing.sample_offset.min(31), 5);
+        }
         object.write(0, 3); // one update block
-        object.write(0, 6); // block offset zero
-        object.write(ramp_code, 2);
+        object.write(timing.block_offset_factor.min(63), 6);
+        if timing.ramp <= 2 {
+            object.write(timing.ramp, 2);
+        } else {
+            object.write(3, 2);
+            object.write(0, 1); // explicit duration
+            object.write(timing.ramp.min(2047), 11);
+        }
         object.write(1, 1); // reserved data absent
         for _ in 0..fixed {
             write_basic_info(&mut object);
@@ -857,7 +1147,6 @@ pub mod synth {
             object.write(u32::from(test.snap), 1);
             object.write(0, 1); // no additional table data
         }
-        let object_data = object.into_bytes();
 
         let mut payload = TestBitWriter::default();
         payload.write(0, 2); // version zero
@@ -885,17 +1174,80 @@ pub mod synth {
             }
         }
         payload.write(0, 1); // no alternate data
-        payload.write(1, 4); // one element
-        payload.write(u32::from(OBJECT_ELEMENT_ID), 4);
-        // The element is one byte longer than the object data: the
-        // discard flag, the data, seven bits of zero padding.
-        payload.write_variable(object_data.len() as u32);
-        payload.write(0, 1); // retain unknown element
-        for byte in &object_data {
-            payload.write(u32::from(*byte), 8);
+        payload.write(1 + elements.len().min(14) as u32, 4);
+        write_element(&mut payload, u32::from(OBJECT_ELEMENT_ID), object);
+        for element in elements.iter().take(14) {
+            let mut body = TestBitWriter::default();
+            let id = match element {
+                TestElement::Trim {
+                    warp_mode,
+                    global_trim_mode,
+                } => {
+                    body.write(*warp_mode, 2);
+                    body.write(0, 2); // reserved
+                    body.write(*global_trim_mode, 2);
+                    body.write(0, 1); // no per-object trim flags
+                    u32::from(super::TRIM_ELEMENT_ID)
+                }
+                TestElement::Extended {
+                    divergence,
+                    fine_position,
+                } => {
+                    let any_divergence = divergence.iter().any(Option::is_some);
+                    body.write(u32::from(any_divergence), 1);
+                    if any_divergence {
+                        for index in 0..objects.len() {
+                            match divergence.get(index).copied().flatten() {
+                                Some(code) => {
+                                    body.write(1, 1);
+                                    body.write(2, 2); // object_div_code follows
+                                    body.write(code.min(63), 6);
+                                }
+                                None => body.write(0, 1),
+                            }
+                        }
+                    }
+                    let any_fine = fine_position.iter().any(Option::is_some);
+                    body.write(u32::from(any_fine), 1);
+                    if any_fine {
+                        for index in 0..objects.len() {
+                            match fine_position.get(index).copied().flatten() {
+                                Some(codes) => {
+                                    body.write(1, 1);
+                                    body.write(0b111, 3);
+                                    for code in codes {
+                                        body.write(code.min(3), 2);
+                                    }
+                                }
+                                None => body.write(0, 1),
+                            }
+                        }
+                    }
+                    u32::from(super::EXTENDED_OBJECT_ELEMENT_ID)
+                }
+                TestElement::Raw { id, body: bytes } => {
+                    for &byte in bytes {
+                        body.write(u32::from(byte), 8);
+                    }
+                    *id & 15
+                }
+            };
+            write_element(&mut payload, id, body);
         }
-        payload.write(0, 7);
         payload.into_bytes()
+    }
+
+    /// `oa_element_md()`: id, size, the discard flag, the body and its
+    /// zero padding to a whole number of bytes.
+    fn write_element(payload: &mut TestBitWriter, id: u32, body: TestBitWriter) {
+        payload.write(id, 4);
+        // The element holds the one-bit discard flag and the body.
+        let bytes = (1 + body.bits.len()).div_ceil(8);
+        payload.write_variable(bytes as u32 - 1);
+        payload.write(0, 1); // retain unknown element
+        let padding = bytes * 8 - 1 - body.bits.len();
+        payload.bits.extend(body.bits);
+        payload.write(0, padding);
     }
 
     fn write_basic_info(bits: &mut TestBitWriter) {
@@ -971,8 +1323,9 @@ mod tests {
         assert_eq!(frame.updates[0].objects[1].linear_gain(), 1.0);
     }
 
-    /// Table 12: a standard bed lists its labels in array-element order
-    /// and every bed object is anchored at its speaker.
+    /// Table 12 / clause 5.2.1.4: a standard bed lists its labels from
+    /// the highest array element down and every bed object is anchored
+    /// at its speaker.
     #[test]
     fn standard_bed_assignment_yields_speaker_labels_and_positions() {
         use super::synth::{TestObject, TestProgram, payload};
@@ -993,24 +1346,172 @@ mod tests {
         assert_eq!(
             labels,
             [
-                JocSpeaker::TopFrontLeft,
-                JocSpeaker::TopFrontRight,
-                JocSpeaker::LeftSurround,
-                JocSpeaker::RightSurround,
-                JocSpeaker::Lfe,
-                JocSpeaker::Center,
                 JocSpeaker::Left,
                 JocSpeaker::Right,
+                JocSpeaker::Center,
+                JocSpeaker::Lfe,
+                JocSpeaker::LeftSurround,
+                JocSpeaker::RightSurround,
+                JocSpeaker::TopFrontLeft,
+                JocSpeaker::TopFrontRight,
             ]
         );
-        assert_eq!(frame.kinds[4], OamdObjectKind::Lfe);
+        assert_eq!(frame.kinds[3], OamdObjectKind::Lfe);
         assert_eq!(frame.kinds[8], OamdObjectKind::Dynamic);
         assert_eq!(frame.labels[8], None);
         assert_eq!(frame.joc_object_indices().count(), 8);
         let last = &frame.updates[0].objects;
-        assert_eq!(last[0].position, JocSpeaker::TopFrontLeft.room_position());
-        assert_eq!(last[5].position, [0.5, 0.0, 0.0]);
+        assert_eq!(last[6].position, JocSpeaker::TopFrontLeft.room_position());
+        assert_eq!(last[2].position, [0.5, 0.0, 0.0]);
         assert_eq!(last[8].position, [1.0, 0.0, 1.0]);
+    }
+
+    /// A trim element with a reserved `warp_mode` (as a professionally
+    /// encoded stream sends it) or with the custom trim mode, and
+    /// elements of unknown ids, leave the object properties usable.
+    #[test]
+    fn reserved_trim_values_and_unknown_elements_do_not_reject_the_payload() {
+        use super::synth::{TestElement, TestObject, TestProgram, TestTiming, payload_with};
+        let objects = [TestObject::at([31, 0, 0]); 15];
+        for elements in [
+            vec![TestElement::Trim {
+                warp_mode: 3,
+                global_trim_mode: 0,
+            }],
+            vec![TestElement::Trim {
+                warp_mode: 1,
+                global_trim_mode: 2,
+            }],
+            vec![
+                TestElement::Raw {
+                    id: 9,
+                    body: vec![0xff; 5],
+                },
+                TestElement::Trim {
+                    warp_mode: 0,
+                    global_trim_mode: 3,
+                },
+                TestElement::Raw {
+                    id: 0,
+                    body: vec![0xa5],
+                },
+            ],
+        ] {
+            let payload = payload_with(
+                TestProgram::Dynamic { lfe: true },
+                1,
+                &objects,
+                TestTiming::default(),
+                &elements,
+            );
+            let frame = OamdDecoder::default()
+                .decode(&payload)
+                .expect("payload with trim / unknown elements");
+            assert_eq!(frame.kinds.len(), 16);
+            assert_eq!(frame.joc_object_indices().count(), 15);
+            assert!(frame.object_element_residue < 8);
+            assert_eq!(frame.updates[0].objects[1].position, [0.5, 0.0, 0.0]);
+            let trim = elements.iter().find_map(|element| match element {
+                TestElement::Trim {
+                    warp_mode,
+                    global_trim_mode,
+                } => Some((*warp_mode as u8, *global_trim_mode as u8)),
+                _ => None,
+            });
+            assert_eq!(
+                frame.warp_mode.zip(frame.global_trim_mode),
+                trim,
+                "trim element fields"
+            );
+        }
+    }
+
+    /// Clauses 5.5.13 to 5.5.15 and Tables 42 / 44: the extended element
+    /// adds fifths of a position step and the object divergence.
+    #[test]
+    fn extended_element_refines_positions_and_carries_divergence() {
+        use super::synth::{TestElement, TestObject, TestProgram, TestTiming, payload_with};
+        let objects = [TestObject::at([10, 20, 5]), TestObject::at([62, 0, -15])];
+        let payload = payload_with(
+            TestProgram::Dynamic { lfe: true },
+            1,
+            &objects,
+            TestTiming::default(),
+            &[TestElement::Extended {
+                divergence: vec![Some(26), None],
+                // Codes 0, 1, 3 are +1, +2 and -2 fifths.
+                fine_position: vec![Some([0, 1, 3]), Some([1, 2, 0])],
+            }],
+        );
+        let frame = OamdDecoder::default().decode(&payload).expect("decode");
+        let first = &frame.updates[0].objects[1];
+        assert!((first.position[0] - (10.0 + 0.2) / 62.0).abs() < 1.0e-6);
+        assert!((first.position[1] - (20.0 + 0.4) / 62.0).abs() < 1.0e-6);
+        assert!((first.position[2] - (5.0 - 0.4) / 15.0).abs() < 1.0e-6);
+        assert!((first.divergence - 0.500_755).abs() < 1.0e-6);
+        // The second object sits on the room boundary: the terms that
+        // point outwards are clamped (clauses 5.6.1.1.8 to 5.6.1.1.11).
+        let second = &frame.updates[0].objects[2];
+        assert_eq!(second.position[0], 1.0);
+        assert_eq!(second.position[1], 0.0);
+        assert!((second.position[2] - (-15.0 + 0.2) / 15.0).abs() < 1.0e-6);
+        assert_eq!(second.divergence, 0.0);
+
+        // Without the element the same objects are on the coarse grid.
+        let plain = payload_with(
+            TestProgram::Dynamic { lfe: true },
+            1,
+            &objects,
+            TestTiming::default(),
+            &[],
+        );
+        let frame = OamdDecoder::default().decode(&plain).expect("decode");
+        assert_eq!(
+            frame.updates[0].objects[1].position,
+            [10.0 / 62.0, 20.0 / 62.0, 5.0 / 15.0]
+        );
+    }
+
+    /// Clause 5.3.2 / Tables 22 to 25: `start_sample` is the sample
+    /// offset plus 32 times the block offset factor.
+    #[test]
+    fn update_timing_fields_are_decoded() {
+        use super::synth::{TestObject, TestProgram, TestTiming, payload_with};
+        let payload = payload_with(
+            TestProgram::Dynamic { lfe: false },
+            0,
+            &[TestObject::at([0, 0, 0])],
+            TestTiming {
+                sample_offset: 16,
+                block_offset_factor: 40,
+                ramp: 700,
+            },
+            &[],
+        );
+        let frame = OamdDecoder::default().decode(&payload).expect("decode");
+        assert_eq!(frame.updates[0].timing.start_sample, 16 + 40 * 32);
+        assert_eq!(frame.updates[0].timing.ramp_duration, 700);
+    }
+
+    /// Clause 5.2.1.2 / figure 3: an object with a distance lies outside
+    /// the room on the ray from the room centre through its coded
+    /// position; it is rendered where that ray leaves the room.
+    #[test]
+    fn an_object_outside_the_room_is_heard_from_the_boundary() {
+        let mut state = OamdObjectState::default_for(OamdObjectKind::Dynamic, None);
+        state.position = [0.75, 0.5, 0.0];
+        assert_eq!(state.room_position(), [0.75, 0.5, 0.0]);
+        state.distance = Some(2.0);
+        assert_eq!(state.room_position(), [1.0, 0.5, 0.0]);
+        state.position = [0.6, 0.9, 0.5];
+        state.distance = Some(f32::INFINITY);
+        let projected = state.room_position();
+        assert!((projected[0] - 0.625).abs() < 1.0e-6);
+        assert!((projected[1] - 1.0).abs() < 1.0e-6);
+        assert!((projected[2] - 0.625).abs() < 1.0e-6);
+        // At the room centre there is no direction to project along.
+        state.position = [0.5, 0.5, 0.0];
+        assert_eq!(state.room_position(), [0.5, 0.5, 0.0]);
     }
 
     fn make_dynamic_test_payload() -> Vec<u8> {

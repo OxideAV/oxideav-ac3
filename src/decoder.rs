@@ -632,20 +632,29 @@ impl Ac3Decoder {
         };
         let mut joc_stereo = None;
         if render_objects {
-            let rendered = decoded.joc_metadata.as_ref().and_then(|metadata| {
-                self.joc_renderer
-                    .render(
-                        metadata,
-                        self.eac3_state.indep_pcm_f32(),
-                        channels as usize,
-                        decoded.acmod,
-                        decoded.lfeon,
-                    )
-                    .ok()
-            });
+            let program = self.eac3_state.indep_pcm_f32();
+            let rendered = match decoded.joc_metadata.as_ref() {
+                Some(metadata) => self.joc_renderer.render_program(
+                    metadata,
+                    program,
+                    channels as usize,
+                    decoded.acmod,
+                    decoded.lfeon,
+                    &decoded.dep_locations,
+                ),
+                // A frame of an object stream without usable metadata
+                // (damaged, concealed) keeps the objects where they are.
+                None => self.joc_renderer.render_held(
+                    program,
+                    channels as usize,
+                    decoded.acmod,
+                    decoded.lfeon,
+                    &decoded.dep_locations,
+                ),
+            };
             let rendered = match rendered {
-                Some(samples) => Some(samples),
-                None => {
+                Ok(samples) => Some(samples),
+                Err(_) => {
                     self.joc_renderer.reset();
                     self.fixed_layout().map(|layout| {
                         let scratch = self.eac3_state.indep_pcm_f32();

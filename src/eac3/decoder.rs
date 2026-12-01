@@ -48,7 +48,7 @@ use super::audfrm::{self, AudFrm};
 use super::bsi::{self, Bsi as Eac3Bsi, StreamType};
 use super::chanmap::{self, ChannelLocation};
 use super::dsp;
-use super::joc::{JocMetadata, parse_ec3_extension_type_a, parse_joc_emdf};
+use super::joc::{JocMetadata, JocParseError, parse_ec3_extension_type_a, parse_joc_emdf};
 
 /// E-AC-3 syncword — same value as base AC-3 (§E.2.2.1).
 // internal — exposed for tests/fuzz; not part of the stable API
@@ -135,6 +135,9 @@ pub struct Eac3DecoderState {
     /// recent substream. JOC carriage is parsed from this typed boundary
     /// instead of probing arbitrary compressed packet bytes.
     skip_fields: Vec<Vec<u8>>,
+    /// What the most recent packet's JOC / OAMD carriage search found.
+    #[doc(hidden)]
+    pub joc_status: JocCarriageStatus,
     /// Per-frame error string (last seen). Diagnostic only.
     pub last_error: Option<String>,
     /// Cumulative count of substream frames this decoder state emitted
@@ -281,6 +284,18 @@ impl Eac3DecoderState {
     /// headroom per cascade step on negatively-signed weights.
     pub fn indep_pcm_f32(&self) -> &[f32] {
         &self.indep_pcm_f32
+    }
+
+    /// Coding-tool usage accumulated over the frames decoded so far:
+    /// the independent substream's, and the sum over the dependent
+    /// substreams.
+    #[doc(hidden)]
+    pub fn tool_stats(&self) -> (crate::audblk::ToolStats, crate::audblk::ToolStats) {
+        let mut dependent = crate::audblk::ToolStats::default();
+        for state in &self.dep_states {
+            dependent.add(&state.tool_stats);
+        }
+        (self.indep_state.tool_stats, dependent)
     }
 
     /// Current channel count of [`Self::indep_pcm_f32`].
@@ -453,6 +468,14 @@ pub struct DecodedFrame {
     pub(crate) joc_metadata: Option<JocMetadata>,
 }
 
+impl DecodedFrame {
+    /// The validated JOC / OAMD metadata of this packet, when present.
+    #[doc(hidden)]
+    pub fn joc_metadata(&self) -> Option<&JocMetadata> {
+        self.joc_metadata.as_ref()
+    }
+}
+
 /// One syncframe of the selected program, located by the packet walk.
 struct Unit<'a> {
     /// The syncframe's bytes.
@@ -470,6 +493,7 @@ struct DepOutput {
     chanmap: Option<u16>,
     locations: Vec<ChannelLocation>,
     joc: Option<JocMetadata>,
+    joc_status: JocCarriageStatus,
 }
 
 /// Decode one or more concatenated E-AC-3 syncframes contained in a
@@ -600,6 +624,7 @@ pub fn decode_eac3_packet_with_next(
     // ---- Pass 2: decode, one period (independent frame + its
     // dependent frames) at a time. ----
     let mut indep_pcm: Option<DecodedFrame> = None;
+    state.joc_status = JocCarriageStatus::NotSignalled;
     let mut joc_metadata: Option<JocMetadata> = None;
     let mut spliced = false;
     let mut i = 0usize;
@@ -647,8 +672,10 @@ pub fn decode_eac3_packet_with_next(
             program_gains,
             carrier.as_deref(),
         );
-        if let Some(metadata) = decode_substream_joc(&bsi, &state.skip_fields) {
-            joc_metadata = Some(metadata);
+        let (metadata, status) = decode_substream_joc(&bsi, &state.skip_fields);
+        state.joc_status = status;
+        if metadata.is_some() {
+            joc_metadata = metadata;
         }
         state.last_indep = Some(IndepProgramShape {
             nchans: pcm.channels,
@@ -665,6 +692,9 @@ pub fn decode_eac3_packet_with_next(
                 splice_dep_into_indep(state, out.nchans, out.chanmap, &out.floats, &out.locations);
             state.dep_locations.extend(extended);
             spliced = true;
+            if out.joc_status != JocCarriageStatus::NotSignalled {
+                state.joc_status = out.joc_status;
+            }
             if out.joc.is_some() {
                 joc_metadata = out.joc;
             }
@@ -837,19 +867,53 @@ fn open_unit<'u, 'a>(
     (std::borrow::Cow::Borrowed(&unit.bsi), audfrm, br)
 }
 
+/// What the search for object-audio carriage in one substream frame
+/// found (TS 103 420 clauses 8.2 / 8.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum JocCarriageStatus {
+    /// `addbsi` does not carry `flag_ec3_extension_type_a`.
+    #[default]
+    NotSignalled,
+    /// The extension is signalled but the `addbsi` bytes are malformed.
+    BadSignal(JocParseError),
+    /// The extension is signalled but no skip field starts an EMDF
+    /// container.
+    NoContainer,
+    /// An EMDF container was found and did not parse.
+    Malformed(JocParseError),
+    /// OAMD and JOC payloads were parsed.
+    Parsed,
+}
+
 /// Decode the Extension Type A signal and a matching JOC/OAMD EMDF
 /// container carried by a declared audio-block skip field. Optional
 /// metadata never makes the compatibility presentation fail: malformed or
-/// unsupported payloads simply return `None` and the caller keeps the
-/// channel-based decode.
-fn decode_substream_joc(bsi: &Eac3Bsi, skip_fields: &[Vec<u8>]) -> Option<JocMetadata> {
-    let signal = parse_ec3_extension_type_a(bsi.addbsi.as_ref()?.payload())
-        .ok()
-        .flatten()?;
-    skip_fields
+/// unsupported payloads return no metadata (the status says why) and the
+/// caller keeps the channel-based decode.
+fn decode_substream_joc(
+    bsi: &Eac3Bsi,
+    skip_fields: &[Vec<u8>],
+) -> (Option<JocMetadata>, JocCarriageStatus) {
+    let Some(addbsi) = bsi.addbsi.as_ref() else {
+        return (None, JocCarriageStatus::NotSignalled);
+    };
+    let signal = match parse_ec3_extension_type_a(addbsi.payload()) {
+        Ok(Some(signal)) => signal,
+        Ok(None) => return (None, JocCarriageStatus::NotSignalled),
+        Err(error) => return (None, JocCarriageStatus::BadSignal(error)),
+    };
+    let mut status = JocCarriageStatus::NoContainer;
+    for field in skip_fields
         .iter()
         .filter(|field| field.starts_with(&[0x58, 0x38]))
-        .find_map(|field| parse_joc_emdf(field, signal).ok())
+    {
+        match parse_joc_emdf(field, signal) {
+            Ok(metadata) => return (Some(metadata), JocCarriageStatus::Parsed),
+            Err(error) => status = JocCarriageStatus::Malformed(error),
+        }
+    }
+    (None, status)
 }
 
 /// Decode one independent substream's audblks. A frame that cannot be
@@ -1047,7 +1111,7 @@ fn decode_dep_unit(
         state.last_error = Some(format!("{e}"));
         state.frames_zero_filled += 1;
     }
-    let joc = decode_substream_joc(&bsi, &skip_fields);
+    let (joc, joc_status) = decode_substream_joc(&bsi, &skip_fields);
     (
         Some(DepOutput {
             floats,
@@ -1055,6 +1119,7 @@ fn decode_dep_unit(
             chanmap: bsi.chanmap,
             locations,
             joc,
+            joc_status,
         }),
         gains,
     )

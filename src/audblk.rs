@@ -244,6 +244,67 @@ impl ChannelState {
     }
 }
 
+/// Which Annex E coding tools a stream uses: counts of frames /
+/// blocks / channel-blocks, accumulated over every E-AC-3 frame a
+/// substream state decoded. For stream inspection tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ToolStats {
+    pub frames: u64,
+    pub blocks: u64,
+    /// Frames with `ahte` and at least one channel in AHT.
+    pub frames_aht: u64,
+    /// Frames with at least one channel in transient pre-noise
+    /// processing.
+    pub frames_transproc: u64,
+    /// Frames with spectral-extension attenuation on a channel.
+    pub frames_spxatten: u64,
+    /// Frames carrying per-block exponent strategies (`expstre`).
+    pub frames_expstre: u64,
+    /// Frames with explicit bit-allocation parameters (`bamode`).
+    pub frames_bamode: u64,
+    /// Frames with delta bit allocation enabled (`dbaflde`).
+    pub frames_dba: u64,
+    /// Frames with skip fields enabled (`skipflde`).
+    pub frames_skipfld: u64,
+    /// Frames with fewer than six blocks.
+    pub frames_short: u64,
+    /// Blocks with standard coupling in use.
+    pub blocks_cpl: u64,
+    /// Blocks with enhanced coupling in use.
+    pub blocks_ecpl: u64,
+    /// Blocks with spectral extension in use.
+    pub blocks_spx: u64,
+    /// Blocks with at least one rematrixing flag set.
+    pub blocks_remat: u64,
+    /// Channel-blocks coded with the short (block-switched) transform.
+    pub channel_blocks_short: u64,
+    /// Channel-blocks without dither (`dithflag == 0`).
+    pub channel_blocks_no_dither: u64,
+}
+
+impl ToolStats {
+    /// Add the counters of `other`.
+    pub fn add(&mut self, other: &Self) {
+        self.frames += other.frames;
+        self.blocks += other.blocks;
+        self.frames_aht += other.frames_aht;
+        self.frames_transproc += other.frames_transproc;
+        self.frames_spxatten += other.frames_spxatten;
+        self.frames_expstre += other.frames_expstre;
+        self.frames_bamode += other.frames_bamode;
+        self.frames_dba += other.frames_dba;
+        self.frames_skipfld += other.frames_skipfld;
+        self.frames_short += other.frames_short;
+        self.blocks_cpl += other.blocks_cpl;
+        self.blocks_ecpl += other.blocks_ecpl;
+        self.blocks_spx += other.blocks_spx;
+        self.blocks_remat += other.blocks_remat;
+        self.channel_blocks_short += other.channel_blocks_short;
+        self.channel_blocks_no_dither += other.channel_blocks_no_dither;
+    }
+}
+
 /// Per-frame decoder state that survives across audio blocks and across
 /// syncframes (delay lines).
 #[derive(Clone)]
@@ -303,6 +364,10 @@ pub struct Ac3State {
     pub deltlen: [[u8; 8]; MAX_FBW + 1],
     pub deltba: [[u8; 8]; MAX_FBW + 1],
 
+    /// Cumulative coding-tool usage of the E-AC-3 frames decoded with
+    /// this state.
+    #[doc(hidden)]
+    pub tool_stats: ToolStats,
     // ---- E-AC-3 spectral extension region state (§E.3.6) ----
     /// Whether SPX is in use in the current block (`spxinu`). When false
     /// the SPX synthesis step in [`dsp_block`] does nothing.
@@ -470,6 +535,7 @@ impl Ac3State {
             deltoffst: [[0; 8]; MAX_FBW + 1],
             deltlen: [[0; 8]; MAX_FBW + 1],
             deltba: [[0; 8]; MAX_FBW + 1],
+            tool_stats: ToolStats::default(),
             spx_in_use: false,
             spx_strtf: 0,
             spx_begin_subbnd: 0,

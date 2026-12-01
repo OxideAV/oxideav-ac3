@@ -538,6 +538,24 @@ pub(crate) fn decode_audblks(
     };
     let mut aht_pending: [bool; AHT_SLOTS] = [false; AHT_SLOTS];
     let mut aht_filled: [bool; AHT_SLOTS] = [false; AHT_SLOTS];
+    if matches!(state.probe, audblk::Probe::Off) {
+        let stats = &mut state.tool_stats;
+        stats.frames += 1;
+        stats.frames_aht += u64::from(
+            audfrm.ahte
+                && (audfrm.chahtinu[..nfchans].contains(&true)
+                    || audfrm.cplahtinu
+                    || (lfeon && audfrm.lfeahtinu)),
+        );
+        stats.frames_transproc += u64::from(audfrm.chintransproc[..nfchans].contains(&true));
+        stats.frames_spxatten +=
+            u64::from(audfrm.spxattene && audfrm.chinspxatten[..nfchans].contains(&true));
+        stats.frames_expstre += u64::from(audfrm.expstre);
+        stats.frames_bamode += u64::from(audfrm.bamode);
+        stats.frames_dba += u64::from(audfrm.dbaflde);
+        stats.frames_skipfld += u64::from(audfrm.skipflde);
+        stats.frames_short += u64::from(bsi.num_blocks < 6);
+    }
     if audfrm.ahte {
         aht_pending[..nfchans].copy_from_slice(&audfrm.chahtinu[..nfchans]);
         aht_pending[MAX_FBW] = audfrm.cplahtinu;
@@ -1532,6 +1550,17 @@ pub(crate) fn decode_audblks(
             let c060 = state.channels[0].coeffs[60];
             let c0133 = state.channels[0].coeffs[133];
             let c10 = state.channels[1].coeffs[0];
+            let blksw: Vec<u8> = (0..nfchans)
+                .map(|ch| u8::from(state.channels[ch].blksw))
+                .collect();
+            let dith: Vec<u8> = (0..nfchans)
+                .map(|ch| u8::from(state.channels[ch].dithflag))
+                .collect();
+            let ends: Vec<usize> = (0..nfchans).map(|ch| state.channels[ch].end_mant).collect();
+            let dyn0 = state.channels[0].dynrng;
+            eprintln!(
+                "DBG blk={blk} blksw={blksw:?} dithflag={dith:?} end_mant={ends:?} dynrng={dyn0}"
+            );
             eprintln!(
                 "DBG blk={blk} cplinu={cplinu} cpl_in_use={} begf_m={} endf_m={} nbnd={} ch0[end={ch0end} excpl={c0excpl}] ch1[end={ch1end} excpl={c1excpl}] cplco0={cplc00:.4} c0[0]={c00:.4} c0[60]={c060:.4} c0[133]={c0133:.4} c1[0]={c10:.4}",
                 state.cpl_in_use, state.cpl_begf_mant, state.cpl_endf_mant, state.cpl_nbnd,
@@ -1579,7 +1608,25 @@ pub(crate) fn decode_audblks(
             mant
         });
         match state.probe {
-            audblk::Probe::Off => {}
+            audblk::Probe::Off => {
+                let short = state.channels[..nfchans]
+                    .iter()
+                    .filter(|channel| channel.blksw)
+                    .count() as u64;
+                let undithered = state.channels[..nfchans]
+                    .iter()
+                    .filter(|channel| !channel.dithflag)
+                    .count() as u64;
+                let remat = bsi.acmod == 2 && state.rematflg.contains(&true);
+                let stats = &mut state.tool_stats;
+                stats.blocks += 1;
+                stats.blocks_cpl += u64::from(cplinu && !ecpl_in_use);
+                stats.blocks_ecpl += u64::from(cplinu && ecpl_in_use);
+                stats.blocks_spx += u64::from(state.spx_in_use);
+                stats.blocks_remat += u64::from(remat);
+                stats.channel_blocks_short += short;
+                stats.channel_blocks_no_dither += undithered;
+            }
             audblk::Probe::FirstBlockCarrier => {
                 state.probe_carrier = ecpl_mant.map(Box::new);
                 return Ok(());

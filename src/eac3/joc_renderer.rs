@@ -16,7 +16,7 @@
 //! speaker when the layout has it and are panned at the speaker's
 //! Table B.10 position otherwise.
 
-use std::{f32::consts::FRAC_PI_2, fmt};
+use std::fmt;
 
 use super::{
     chanmap::ChannelLocation,
@@ -26,14 +26,13 @@ use super::{
         Complex32, QMF_RECONSTRUCTION_DELAY, QMF_SUBBANDS, QMF_TIMESLOTS_PER_EAC3_FRAME,
         QmfAnalysis, QmfSynthesis,
     },
-    joc_reconstruct::{JocMatrixDecoder, JocReconstructionError},
+    joc_reconstruct::{JocMatrixDecoder, JocMatrixFrame, JocReconstructionError},
     oamd::{OamdDecoder, OamdFrame, OamdObjectKind, OamdObjectState, OamdParseError},
 };
 
 const SAMPLES_PER_JOC_FRAME: usize = QMF_SUBBANDS * QMF_TIMESLOTS_PER_EAC3_FRAME;
 const MAX_JOC_OBJECTS: usize = 16;
 const LFE_STEREO_GAIN: f32 = 0.5;
-const DIFFUSE_STEREO_GAIN: f32 = std::f32::consts::FRAC_1_SQRT_2;
 /// Spacing of the panning-gain grid of the multichannel layouts; OAMD
 /// update blocks start on multiples of 32 samples (clause 5.6.2.5).
 const GAIN_GRID: usize = 32;
@@ -72,6 +71,84 @@ impl From<OamdParseError> for JocRenderError {
     }
 }
 
+/// The rendering properties of one object at one instant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ObjectProps {
+    /// In-room position (clause 4.2.1 scale).
+    position: [f32; 3],
+    size: [f32; 3],
+    /// Linear object gain; 0 for an inactive object.
+    gain: f32,
+    zone_constraints: u8,
+    elevation_enabled: bool,
+    channel_lock: bool,
+}
+
+impl ObjectProps {
+    fn of(state: &OamdObjectState) -> Self {
+        let gain = if state.active {
+            state.linear_gain()
+        } else {
+            0.0
+        };
+        Self {
+            position: state.room_position(),
+            size: state.size,
+            gain: if gain.is_finite() { gain } else { 0.0 },
+            zone_constraints: state.zone_constraints,
+            elevation_enabled: state.elevation_enabled,
+            channel_lock: state.channel_lock,
+        }
+    }
+}
+
+/// The interpolation an object's properties are in: from `from` at
+/// `start` to `to` at `start + duration` (clause 5.3.2), on the
+/// renderer's sample clock.
+#[derive(Clone, Copy, Debug)]
+struct PropertyTrack {
+    from: ObjectProps,
+    to: ObjectProps,
+    start: i64,
+    duration: u32,
+}
+
+impl PropertyTrack {
+    /// The properties at `time`: coordinates, size and gain are
+    /// interpolated, the discrete properties switch at the ramp's
+    /// midpoint.
+    fn at(&self, time: i64) -> ObjectProps {
+        let elapsed = time - self.start;
+        if self.duration == 0 || elapsed >= i64::from(self.duration) {
+            return self.to;
+        }
+        if elapsed <= 0 {
+            return self.from;
+        }
+        let alpha = elapsed as f32 / self.duration as f32;
+        let lerp = |a: f32, b: f32| a + (b - a) * alpha;
+        let lerp3 =
+            |a: [f32; 3], b: [f32; 3]| [lerp(a[0], b[0]), lerp(a[1], b[1]), lerp(a[2], b[2])];
+        let discrete = if alpha >= 0.5 { &self.to } else { &self.from };
+        ObjectProps {
+            position: lerp3(self.from.position, self.to.position),
+            size: lerp3(self.from.size, self.to.size),
+            gain: lerp(self.from.gain, self.to.gain),
+            zone_constraints: discrete.zone_constraints,
+            elevation_enabled: discrete.elevation_enabled,
+            channel_lock: discrete.channel_lock,
+        }
+    }
+}
+
+/// One OAMD update block waiting for the renderer's clock to reach it.
+struct PendingUpdate {
+    time: i64,
+    duration: u32,
+    /// Target properties of every OAMD object.
+    props: Vec<ObjectProps>,
+}
+
 // internal — exposed for tests/fuzz; not part of the stable API
 #[doc(hidden)]
 pub struct JocRenderer {
@@ -80,13 +157,33 @@ pub struct JocRenderer {
     oamd: OamdDecoder,
     analyses: Vec<QmfAnalysis>,
     syntheses: Vec<QmfSynthesis>,
-    /// `[object][delay slot][output channel]` panning gains, delayed to
-    /// line up with the QMF reconstruction delay.
-    gain_delay: Vec<f32>,
     lfe_delay: Vec<f32>,
     delay_position: usize,
     shape: Option<(usize, usize)>,
-    last_sequence: Option<u16>,
+    /// Sample clock: the time of the first input sample of the next
+    /// frame. The output runs `QMF_RECONSTRUCTION_DELAY` samples behind.
+    clock: i64,
+    /// Object kinds and bed labels the tracks were built for.
+    program: Option<(Vec<OamdObjectKind>, Vec<Option<JocSpeaker>>)>,
+    /// One track per OAMD object (empty until the first OAMD payload).
+    tracks: Vec<PropertyTrack>,
+    pending: std::collections::VecDeque<PendingUpdate>,
+    /// Per OAMD object: the properties its cached gains were computed
+    /// for, and those gains.
+    gain_cache: Vec<(Option<ObjectProps>, [f32; MAX_LAYOUT_CHANNELS])>,
+    /// `[OAMD object][channel]` gains at the first knot of the next
+    /// frame (the last knot of the frame before).
+    boundary_gains: Vec<[f32; MAX_LAYOUT_CHANNELS]>,
+    boundary_valid: bool,
+    /// `[object][sample]` reconstructed object essences of the last
+    /// rendered frame (delayed by the QMF pair).
+    object_pcm: Vec<f32>,
+    /// OAMD of the last rendered frame.
+    last_oamd: Option<OamdFrame>,
+    /// Why the last frame's OAMD payload was not used, if it was not.
+    last_oamd_error: Option<OamdParseError>,
+    knots: Vec<[f32; MAX_LAYOUT_CHANNELS]>,
+    inputs: Vec<[Complex32; QMF_SUBBANDS]>,
 }
 
 impl Default for JocRenderer {
@@ -105,12 +202,50 @@ impl JocRenderer {
             oamd: OamdDecoder::default(),
             analyses: Vec::new(),
             syntheses: Vec::new(),
-            gain_delay: Vec::new(),
             lfe_delay: vec![0.0; QMF_RECONSTRUCTION_DELAY],
             delay_position: 0,
             shape: None,
-            last_sequence: None,
+            clock: 0,
+            program: None,
+            tracks: Vec::new(),
+            pending: std::collections::VecDeque::new(),
+            gain_cache: Vec::new(),
+            boundary_gains: Vec::new(),
+            boundary_valid: false,
+            object_pcm: Vec::new(),
+            last_oamd: None,
+            last_oamd_error: None,
+            knots: Vec::new(),
+            inputs: Vec::new(),
         }
+    }
+
+    /// The object essences the last [`render`](Self::render) call
+    /// reconstructed: `objects × 1536` samples, object after object.
+    #[doc(hidden)]
+    pub fn last_object_pcm(&self) -> &[f32] {
+        &self.object_pcm
+    }
+
+    /// The object metadata of the last rendered frame.
+    #[doc(hidden)]
+    pub fn last_oamd(&self) -> Option<&OamdFrame> {
+        self.last_oamd.as_ref()
+    }
+
+    /// The parse error of the last frame's OAMD payload, when it had
+    /// one (the objects then keep their previous properties).
+    #[doc(hidden)]
+    pub fn last_oamd_error(&self) -> Option<OamdParseError> {
+        self.last_oamd_error
+    }
+
+    /// Whether object properties have been received since the last
+    /// reset: a frame without usable metadata can then be rendered by
+    /// [`render_held`](Self::render_held).
+    #[doc(hidden)]
+    pub fn is_engaged(&self) -> bool {
+        self.shape.is_some() && !self.tracks.is_empty()
     }
 
     /// The layout this renderer produces.
@@ -125,11 +260,17 @@ impl JocRenderer {
         self.oamd.reset();
         self.analyses.clear();
         self.syntheses.clear();
-        self.gain_delay.clear();
         self.lfe_delay.fill(0.0);
         self.delay_position = 0;
         self.shape = None;
-        self.last_sequence = None;
+        self.clock = 0;
+        self.program = None;
+        self.tracks.clear();
+        self.pending.clear();
+        self.gain_cache.clear();
+        self.boundary_valid = false;
+        self.last_oamd = None;
+        self.last_oamd_error = None;
     }
 
     /// Render one 1,536-sample, bitstream-order E-AC-3 frame to interleaved
@@ -151,9 +292,11 @@ impl JocRenderer {
 
     /// Render one 1,536-sample, bitstream-order E-AC-3 frame to the
     /// renderer's layout, interleaved in [`JocLayout::speakers`] order.
-    /// For the currently standardized five-channel JOC configurations the
-    /// input (bitstream) order is `L, C, R, Ls, Rs, (LFE)`.
-    #[allow(clippy::too_many_lines)]
+    /// For the five-channel JOC configurations the input (bitstream)
+    /// order is `L, C, R, Ls, Rs, (LFE)`.
+    ///
+    /// The output runs 577 samples (the analysis / synthesis filter-bank
+    /// pair) behind the input.
     #[doc(hidden)]
     pub fn render(
         &mut self,
@@ -163,96 +306,256 @@ impl JocRenderer {
         acmod: u8,
         lfeon: bool,
     ) -> Result<Vec<f32>, JocRenderError> {
-        if metadata.num_channels != 5 || !matches!(metadata.downmix_config, 0 | 3) {
-            return Err(JocRenderError::Unsupported(
-                "non-5.X JOC downmix configuration",
-            ));
+        self.render_program(metadata, pcm, source_channels, acmod, lfeon, &[])
+    }
+
+    /// [`render`](Self::render) for a program extended by dependent
+    /// substreams: `extra` names the channels that follow the `acmod`
+    /// channels and the LFE in `pcm`. The seven-channel JOC
+    /// configurations take their sixth and seventh downmix channel from
+    /// there.
+    #[doc(hidden)]
+    pub fn render_program(
+        &mut self,
+        metadata: &JocMetadata,
+        pcm: &[f32],
+        source_channels: usize,
+        acmod: u8,
+        lfeon: bool,
+        extra: &[ChannelLocation],
+    ) -> Result<Vec<f32>, JocRenderError> {
+        let num_objects = usize::from(metadata.num_objects);
+        let num_channels = usize::from(metadata.num_channels);
+        let sources = downmix_sources(metadata.downmix_config, acmod, lfeon, extra)?;
+        if sources.len() != num_channels {
+            return Err(JocRenderError::Invalid("JOC downmix channel count"));
         }
-        if acmod != 7 {
-            return Err(JocRenderError::Unsupported(
-                "JOC base presentation other than 3/2",
-            ));
-        }
-        let expected_channels = 5 + usize::from(lfeon);
-        if source_channels != expected_channels {
+        if source_channels != 5 + usize::from(lfeon) + extra.len() {
             return Err(JocRenderError::Invalid("JOC source channel count"));
         }
         if pcm.len() != SAMPLES_PER_JOC_FRAME * source_channels {
             return Err(JocRenderError::Invalid("JOC PCM frame length"));
         }
-
-        let num_objects = usize::from(metadata.num_objects);
-        let num_channels = usize::from(metadata.num_channels);
         if !(1..=MAX_JOC_OBJECTS).contains(&num_objects) {
             return Err(JocRenderError::Invalid("JOC object count"));
         }
 
-        let shape = (num_channels, num_objects);
-        let expected_sequence = self
-            .last_sequence
-            .map(|sequence| if sequence == 1023 { 1 } else { sequence + 1 });
-        if metadata.sequence_count != 0
-            && (expected_sequence != Some(metadata.sequence_count) || self.shape != Some(shape))
-        {
-            self.reset();
-            return Err(JocRenderError::Unsupported(
-                "JOC sequence without an initialization frame",
-            ));
-        }
-        if metadata.sequence_count == 0 {
-            self.reset();
-        }
-        self.ensure_shape(shape);
-        self.last_sequence = Some(metadata.sequence_count);
-
-        let oamd = self.oamd.decode(&metadata.oamd_payload)?;
-        if oamd
-            .kinds
-            .iter()
-            .any(|kind| matches!(kind, OamdObjectKind::Isf))
-        {
-            // The intermediate spatial format's stacked-ring geometry is
-            // not defined by TS 103 420.
-            return Err(JocRenderError::Unsupported(
-                "intermediate-spatial-format OAMD program assignment",
-            ));
-        }
-        let object_indices: Vec<_> = oamd.joc_object_indices().collect();
-        if object_indices.len() != num_objects
-            || oamd.starting_objects.len() != oamd.kinds.len()
-            || oamd.labels.len() != oamd.kinds.len()
-            || oamd
-                .updates
+        // Object properties first: a payload that cannot be used leaves
+        // every stream state untouched.
+        let oamd = match self.oamd.decode(&metadata.oamd_payload) {
+            Ok(frame) => {
+                self.last_oamd_error = None;
+                Some(frame)
+            }
+            Err(error) => {
+                self.last_oamd_error = Some(error);
+                None
+            }
+        };
+        if let Some(frame) = &oamd {
+            if frame
+                .kinds
                 .iter()
-                .any(|update| update.objects.len() != oamd.kinds.len())
-        {
-            return Err(JocRenderError::Invalid("OAMD/JOC object mapping"));
+                .any(|kind| matches!(kind, OamdObjectKind::Isf))
+            {
+                // The intermediate spatial format's stacked-ring geometry
+                // is not defined by TS 103 420.
+                return Err(JocRenderError::Unsupported(
+                    "intermediate-spatial-format OAMD program assignment",
+                ));
+            }
+            if frame.joc_object_indices().count() != num_objects {
+                return Err(JocRenderError::Invalid("OAMD/JOC object mapping"));
+            }
+        } else if !self.is_engaged() || self.shape != Some((num_channels, num_objects)) {
+            // No earlier properties to hold the objects at.
+            return Err(JocRenderError::Oamd(
+                self.last_oamd_error
+                    .unwrap_or(OamdParseError::Invalid("OAMD payload")),
+            ));
         }
-        if oamd
-            .updates
-            .windows(2)
-            .any(|updates| updates[0].timing.start_sample > updates[1].timing.start_sample)
-        {
-            return Err(JocRenderError::Invalid("OAMD update ordering"));
-        }
-        validate_oamd_timing(&oamd)?;
 
+        self.ensure_shape((num_channels, num_objects));
         let matrices = self.matrices.interpolate(metadata)?;
         if matrices.num_channels() != num_channels || matrices.num_objects() != num_objects {
             return Err(JocRenderError::Invalid("JOC matrix shape"));
         }
+        if let Some(frame) = oamd {
+            self.schedule(&frame);
+            self.last_oamd = Some(frame);
+        }
+        Ok(self.synthesize(&matrices, pcm, source_channels, &sources, lfeon))
+    }
 
-        let mut object_pcm = vec![0.0_f32; num_objects * SAMPLES_PER_JOC_FRAME];
-        let mut inputs = vec![[Complex32::default(); QMF_SUBBANDS]; num_channels];
-        for timeslot in 0..QMF_TIMESLOTS_PER_EAC3_FRAME {
-            for (channel, input) in inputs.iter_mut().enumerate() {
-                let source_channel = joc_to_bitstream_channel(channel);
-                let mut block = [0.0_f32; QMF_SUBBANDS];
-                for (sample, value) in block.iter_mut().enumerate() {
-                    let frame = timeslot * QMF_SUBBANDS + sample;
-                    *value = pcm[frame * source_channels + source_channel];
+    /// Render a frame that carries no usable object metadata with the
+    /// reconstruction matrices and object properties of the frame
+    /// before, so that a damaged frame does not interrupt the object
+    /// presentation. Fails when nothing has been rendered yet or the
+    /// program's shape differs.
+    #[doc(hidden)]
+    pub fn render_held(
+        &mut self,
+        pcm: &[f32],
+        source_channels: usize,
+        acmod: u8,
+        lfeon: bool,
+        extra: &[ChannelLocation],
+    ) -> Result<Vec<f32>, JocRenderError> {
+        let Some((num_channels, _)) = self.shape.filter(|_| self.is_engaged()) else {
+            return Err(JocRenderError::Invalid("no JOC state to hold"));
+        };
+        let sources = held_sources(num_channels, acmod, lfeon, extra)?;
+        if source_channels != 5 + usize::from(lfeon) + extra.len()
+            || pcm.len() != SAMPLES_PER_JOC_FRAME * source_channels
+        {
+            return Err(JocRenderError::Invalid("JOC PCM frame length"));
+        }
+        let matrices = self.matrices.hold();
+        Ok(self.synthesize(&matrices, pcm, source_channels, &sources, lfeon))
+    }
+
+    /// Queue the update blocks of one OAMD payload on the sample clock
+    /// (clause 5.3.2: `start_sample` counts from the frame's first
+    /// sample).
+    fn schedule(&mut self, frame: &OamdFrame) {
+        let same_program = self
+            .program
+            .as_ref()
+            .is_some_and(|(kinds, labels)| *kinds == frame.kinds && *labels == frame.labels);
+        if !same_program {
+            // A new object list: nothing to interpolate from.
+            self.program = Some((frame.kinds.clone(), frame.labels.clone()));
+            self.tracks.clear();
+            self.pending.clear();
+            self.gain_cache.clear();
+            self.boundary_valid = false;
+        }
+        for update in &frame.updates {
+            let time = self.clock + i64::from(update.timing.start_sample);
+            let props: Vec<ObjectProps> = update.objects.iter().map(ObjectProps::of).collect();
+            if self.tracks.is_empty() {
+                // The first properties of a program take effect at once.
+                self.tracks = props
+                    .iter()
+                    .map(|&props| PropertyTrack {
+                        from: props,
+                        to: props,
+                        start: time,
+                        duration: 0,
+                    })
+                    .collect();
+                self.gain_cache = vec![(None, [0.0; MAX_LAYOUT_CHANNELS]); props.len()];
+                self.boundary_gains = vec![[0.0; MAX_LAYOUT_CHANNELS]; props.len()];
+                self.boundary_valid = false;
+                continue;
+            }
+            let entry = PendingUpdate {
+                time,
+                duration: u32::from(update.timing.ramp_duration),
+                props,
+            };
+            // Update blocks arrive in time order except when an earlier
+            // frame scheduled one far into the next frame.
+            let position = self
+                .pending
+                .iter()
+                .position(|queued| queued.time > entry.time)
+                .unwrap_or(self.pending.len());
+            self.pending.insert(position, entry);
+        }
+    }
+
+    /// Start every update block due at `time`.
+    fn apply_due(&mut self, time: i64) {
+        while self
+            .pending
+            .front()
+            .is_some_and(|update| update.time <= time)
+        {
+            let Some(update) = self.pending.pop_front() else {
+                break;
+            };
+            if update.props.len() != self.tracks.len() {
+                continue;
+            }
+            for (track, &to) in self.tracks.iter_mut().zip(&update.props) {
+                *track = PropertyTrack {
+                    from: track.at(update.time),
+                    to,
+                    start: update.time,
+                    duration: update.duration,
+                };
+            }
+        }
+    }
+
+    /// Panning gains of OAMD object `object` at `time`, object gain
+    /// included.
+    fn gains_at(&mut self, object: usize, time: i64) -> [f32; MAX_LAYOUT_CHANNELS] {
+        let props = self.tracks[object].at(time);
+        let cache = &mut self.gain_cache[object];
+        if cache.0 == Some(props) {
+            return cache.1;
+        }
+        let mut gains = [0.0; MAX_LAYOUT_CHANNELS];
+        if props.gain != 0.0 {
+            let (kinds, labels) = self.program.as_ref().expect("tracks imply a program");
+            match (kinds[object], labels[object]) {
+                // The LFE object is the bypassed LFE channel: only its
+                // gain matters, carried in slot 0.
+                (OamdObjectKind::Lfe, _) => gains[0] = 1.0,
+                (OamdObjectKind::Bed, Some(speaker)) => {
+                    speaker_gains(&self.panner, speaker, &mut gains);
                 }
-                *input = self.analyses[channel].process(&block);
+                _ => self.panner.gains(
+                    &PanSource {
+                        position: props.position,
+                        size: props.size,
+                        zone_constraints: props.zone_constraints,
+                        elevation_enabled: props.elevation_enabled,
+                        channel_lock: props.channel_lock,
+                    },
+                    &mut gains,
+                ),
+            }
+            for value in &mut gains {
+                *value *= props.gain;
+            }
+        }
+        *cache = (Some(props), gains);
+        gains
+    }
+
+    /// Filter-bank analysis, clause 6.6.6 reconstruction, synthesis and
+    /// the mix of the object essences into the layout.
+    fn synthesize(
+        &mut self,
+        matrices: &JocMatrixFrame,
+        pcm: &[f32],
+        source_channels: usize,
+        sources: &[usize],
+        lfeon: bool,
+    ) -> Vec<f32> {
+        let num_objects = matrices.num_objects();
+        let mut object_pcm = std::mem::take(&mut self.object_pcm);
+        object_pcm.clear();
+        object_pcm.resize(num_objects * SAMPLES_PER_JOC_FRAME, 0.0_f32);
+        let mut inputs = std::mem::take(&mut self.inputs);
+        inputs.clear();
+        inputs.resize(sources.len(), [Complex32::default(); QMF_SUBBANDS]);
+        for timeslot in 0..QMF_TIMESLOTS_PER_EAC3_FRAME {
+            for ((input, analysis), &source_channel) in
+                inputs.iter_mut().zip(&mut self.analyses).zip(sources)
+            {
+                let mut block = [0.0_f32; QMF_SUBBANDS];
+                let first = timeslot * QMF_SUBBANDS * source_channels + source_channel;
+                for (value, sample) in block
+                    .iter_mut()
+                    .zip(pcm[first..].iter().step_by(source_channels))
+                {
+                    *value = *sample;
+                }
+                *input = analysis.process(&block);
             }
 
             for (object, synthesis) in self.syntheses.iter_mut().enumerate() {
@@ -260,8 +563,13 @@ impl JocRenderer {
                 // channel loop is outermost so the subband loop runs over
                 // independent accumulators.
                 let mut reconstructed = [Complex32::default(); QMF_SUBBANDS];
+                let mut silent = true;
                 for (channel, input) in inputs.iter().enumerate() {
                     let coefficients = matrices.subbands(object, timeslot, channel);
+                    if matrices.is_zero(object, channel) {
+                        continue;
+                    }
+                    silent = false;
                     for ((value, sample), &coefficient) in
                         reconstructed.iter_mut().zip(input).zip(coefficients)
                     {
@@ -269,10 +577,7 @@ impl JocRenderer {
                         value.im = sample.im.mul_add(coefficient, value.im);
                     }
                 }
-                if reconstructed.iter().all(|sample| {
-                    sample.re.abs() <= f32::EPSILON && sample.im.abs() <= f32::EPSILON
-                }) && synthesis.is_silent()
-                {
+                if silent && synthesis.is_silent() {
                     continue;
                 }
                 let output = synthesis.process(&reconstructed);
@@ -280,84 +585,86 @@ impl JocRenderer {
                 object_pcm[start..start + QMF_SUBBANDS].copy_from_slice(&output);
             }
         }
+        self.inputs = inputs;
 
+        // Panning gains on a 32-sample grid of the output timeline,
+        // which runs `QMF_RECONSTRUCTION_DELAY` samples behind the
+        // metadata clock.
         let channels = self.panner.channels();
-        let stereo = self.layout() == JocLayout::Stereo;
-        // Multichannel layouts: panning gains on the 32-sample grid.
-        let mut knots = Vec::new();
-        if !stereo {
-            knots.resize(num_objects * GAIN_KNOTS * channels, 0.0_f32);
-            for (object, &oamd_index) in object_indices.iter().enumerate() {
-                for knot in 0..GAIN_KNOTS {
-                    let gains = layout_gains_at(&self.panner, &oamd, oamd_index, knot * GAIN_GRID);
-                    let start = (object * GAIN_KNOTS + knot) * channels;
-                    knots[start..start + channels].copy_from_slice(&gains[..channels]);
+        let oamd_objects = self.tracks.len();
+        let mut knots = std::mem::take(&mut self.knots);
+        knots.clear();
+        knots.resize(oamd_objects * GAIN_KNOTS, [0.0; MAX_LAYOUT_CHANNELS]);
+        let output_start = self.clock - QMF_RECONSTRUCTION_DELAY as i64;
+        for knot in 0..GAIN_KNOTS {
+            let time = output_start + (knot * GAIN_GRID) as i64;
+            if knot == 0 && self.boundary_valid {
+                for object in 0..oamd_objects {
+                    knots[object * GAIN_KNOTS] = self.boundary_gains[object];
                 }
+                continue;
+            }
+            self.apply_due(time);
+            for object in 0..oamd_objects {
+                knots[object * GAIN_KNOTS + knot] = self.gains_at(object, time);
             }
         }
+        for object in 0..oamd_objects {
+            self.boundary_gains[object] = knots[object * GAIN_KNOTS + GAIN_KNOTS - 1];
+        }
+        self.boundary_valid = true;
 
-        type RampKey = (*const OamdObjectState, *const OamdObjectState, u32);
-        let mut stereo_memo: Vec<(Option<RampKey>, [f32; 2])> = vec![(None, [0.0; 2]); num_objects];
+        let stereo = self.layout() == JocLayout::Stereo;
         let mut output = vec![0.0_f32; SAMPLES_PER_JOC_FRAME * channels];
-        for (sample, mixed) in output.chunks_exact_mut(channels).enumerate() {
-            let delay = self.delay_position;
-            for (object, &oamd_index) in object_indices.iter().enumerate() {
-                let mut current_gain = [0.0_f32; MAX_LAYOUT_CHANNELS];
-                if stereo {
-                    // The gains are a pure function of the ramp the sample
-                    // falls in and its position there: outside a ramp
-                    // they repeat sample after sample.
-                    let (from, to, alpha) = ramp_at(&oamd, oamd_index, sample);
-                    let key = (
-                        std::ptr::from_ref(from),
-                        std::ptr::from_ref(to),
-                        alpha.to_bits(),
-                    );
-                    let memo = &mut stereo_memo[object];
-                    if memo.0 != Some(key) {
-                        *memo = (Some(key), stereo_gains(from, to, alpha));
-                    }
-                    current_gain[..2].copy_from_slice(&memo.1);
-                } else {
+        let (kinds, _) = self.program.as_ref().expect("rendering implies a program");
+        let mut joc_object = 0;
+        for (object, kind) in kinds.iter().enumerate() {
+            let knots = &knots[object * GAIN_KNOTS..(object + 1) * GAIN_KNOTS];
+            if matches!(kind, OamdObjectKind::Lfe) {
+                continue;
+            }
+            let essence =
+                &object_pcm[joc_object * SAMPLES_PER_JOC_FRAME..][..SAMPLES_PER_JOC_FRAME];
+            joc_object += 1;
+            mix_object(essence, knots, channels, &mut output);
+        }
+
+        if lfeon {
+            // E-AC-3 keeps the LFE after the full-bandwidth channels of
+            // the independent substream: slot 5 of a 3/2 program. It
+            // bypasses the JOC decoder (Table 47, note) and is delayed to
+            // stay aligned with the objects; the LFE object's gain
+            // applies to it.
+            let lfe_object = kinds
+                .iter()
+                .position(|kind| matches!(kind, OamdObjectKind::Lfe));
+            let lfe_channel = self.panner.lfe_channel();
+            for (sample, mixed) in output.chunks_exact_mut(channels).enumerate() {
+                let delay = self.delay_position;
+                let delayed = self.lfe_delay[delay];
+                self.lfe_delay[delay] = pcm[sample * source_channels + 5];
+                self.delay_position = (delay + 1) % QMF_RECONSTRUCTION_DELAY;
+                let gain = lfe_object.map_or(1.0, |object| {
                     let knot = sample / GAIN_GRID;
                     let fraction = (sample % GAIN_GRID) as f32 / GAIN_GRID as f32;
-                    let start = (object * GAIN_KNOTS + knot) * channels;
-                    let (from, to) = knots[start..start + 2 * channels].split_at(channels);
-                    for ((gain, &from), &to) in current_gain.iter_mut().zip(from).zip(to) {
-                        *gain = from + (to - from) * fraction;
-                    }
-                }
-                let delay_index = (object * QMF_RECONSTRUCTION_DELAY + delay) * channels;
-                let delayed = &mut self.gain_delay[delay_index..delay_index + channels];
-                let value = object_pcm[object * SAMPLES_PER_JOC_FRAME + sample];
-                for ((out, delayed_gain), &gain) in
-                    mixed.iter_mut().zip(delayed.iter_mut()).zip(&current_gain)
-                {
-                    *out = value.mul_add(*delayed_gain, *out);
-                    *delayed_gain = gain;
-                }
-            }
-
-            if lfeon {
-                // E-AC-3 keeps LFE after every full-bandwidth channel in
-                // bitstream order, so acmod 3/2 + LFE uses slot 5.
-                let current_lfe = pcm[sample * source_channels + source_channels - 1];
-                let delayed_lfe = self.lfe_delay[delay];
-                self.lfe_delay[delay] = current_lfe;
+                    let from = knots[object * GAIN_KNOTS + knot][0];
+                    let to = knots[object * GAIN_KNOTS + knot + 1][0];
+                    from + (to - from) * fraction
+                });
+                let value = delayed * gain;
                 if stereo {
-                    mixed[0] = delayed_lfe.mul_add(LFE_STEREO_GAIN, mixed[0]);
-                    mixed[1] = delayed_lfe.mul_add(LFE_STEREO_GAIN, mixed[1]);
-                } else if let Some(lfe_channel) = self.panner.lfe_channel() {
-                    mixed[lfe_channel] += delayed_lfe;
+                    mixed[0] = value.mul_add(LFE_STEREO_GAIN, mixed[0]);
+                    mixed[1] = value.mul_add(LFE_STEREO_GAIN, mixed[1]);
+                } else if let Some(channel) = lfe_channel {
+                    mixed[channel] += value;
                 }
-            }
-
-            self.delay_position += 1;
-            if self.delay_position == QMF_RECONSTRUCTION_DELAY {
-                self.delay_position = 0;
             }
         }
-        Ok(output)
+
+        self.knots = knots;
+        self.object_pcm = object_pcm;
+        self.clock += SAMPLES_PER_JOC_FRAME as i64;
+        output
     }
 
     /// Route a decoded channel program (no object metadata) to the
@@ -448,45 +755,108 @@ impl JocRenderer {
             return;
         }
         let (num_channels, num_objects) = shape;
+        self.matrices.reset();
         self.analyses = vec![QmfAnalysis::default(); num_channels];
         self.syntheses = vec![QmfSynthesis::default(); num_objects];
-        self.gain_delay =
-            vec![0.0; num_objects * QMF_RECONSTRUCTION_DELAY * self.panner.channels()];
         self.lfe_delay.fill(0.0);
         self.delay_position = 0;
         self.shape = Some(shape);
     }
 }
 
-fn validate_oamd_timing(frame: &OamdFrame) -> Result<(), JocRenderError> {
-    let mut previous_end = 0_usize;
-    for update in &frame.updates {
-        let start = usize::from(update.timing.start_sample);
-        let end = start
-            .checked_add(usize::from(update.timing.ramp_duration))
-            .ok_or(JocRenderError::Invalid("OAMD ramp timing"))?;
-        if start < previous_end {
-            return Err(JocRenderError::Unsupported("overlapping OAMD ramps"));
+/// Add one object essence to the interleaved output with gains that run
+/// linearly between the knots of the 32-sample grid.
+fn mix_object(
+    essence: &[f32],
+    knots: &[[f32; MAX_LAYOUT_CHANNELS]],
+    channels: usize,
+    output: &mut [f32],
+) {
+    for (segment, (samples, mixed)) in essence
+        .as_chunks::<GAIN_GRID>()
+        .0
+        .iter()
+        .zip(output.chunks_exact_mut(GAIN_GRID * channels))
+        .enumerate()
+    {
+        let (from, to) = (&knots[segment], &knots[segment + 1]);
+        for channel in 0..channels {
+            let (start, end) = (from[channel], to[channel]);
+            if start == 0.0 && end == 0.0 {
+                continue;
+            }
+            let step = (end - start) / GAIN_GRID as f32;
+            let mut gain = start;
+            for (&value, out) in samples
+                .iter()
+                .zip(mixed[channel..].iter_mut().step_by(channels))
+            {
+                *out = value.mul_add(gain, *out);
+                gain += step;
+            }
         }
-        if start > SAMPLES_PER_JOC_FRAME || end > SAMPLES_PER_JOC_FRAME {
-            return Err(JocRenderError::Unsupported("cross-frame OAMD ramp"));
-        }
-        previous_end = end;
     }
-    Ok(())
 }
 
-fn joc_to_bitstream_channel(channel: usize) -> usize {
-    // TS 103 420 JOC order is L, R, C, Ls, Rs. The E-AC-3 acmod=7
-    // decoder scratch is in bitstream order L, C, R, Ls, Rs, (LFE).
-    match channel {
-        0 => 0,
-        1 => 2,
-        2 => 1,
-        3 => 3,
-        4 => 4,
-        _ => channel,
+/// Index, in the decoder's bitstream-order program, of every JOC
+/// downmix channel (Tables 47 and 53: `L, R, C, Ls, Rs`, then the pair
+/// the configuration adds).
+fn downmix_sources(
+    downmix_config: u8,
+    acmod: u8,
+    lfeon: bool,
+    extra: &[ChannelLocation],
+) -> Result<Vec<usize>, JocRenderError> {
+    if acmod != 7 {
+        return Err(JocRenderError::Unsupported(
+            "JOC base presentation other than 3/2",
+        ));
     }
+    // The 3/2 program is coded L, C, R, Ls, Rs, (LFE).
+    let mut sources = vec![0, 2, 1, 3, 4];
+    let pair = match downmix_config {
+        0 | 3 => return Ok(sources),
+        // 7.X: the back pair.
+        1 => [
+            ChannelLocation::LeftRearSurround,
+            ChannelLocation::RightRearSurround,
+        ],
+        // 5.X + 2: the top front pair.
+        2 | 4 => [
+            ChannelLocation::VerticalHeightLeft,
+            ChannelLocation::VerticalHeightRight,
+        ],
+        _ => {
+            return Err(JocRenderError::Unsupported(
+                "reserved JOC downmix configuration",
+            ));
+        }
+    };
+    let first_extra = 5 + usize::from(lfeon);
+    for wanted in pair {
+        let index = extra
+            .iter()
+            .position(|&location| location == wanted)
+            .ok_or(JocRenderError::Unsupported(
+                "JOC downmix channel missing from the program",
+            ))?;
+        sources.push(first_extra + index);
+    }
+    Ok(sources)
+}
+
+/// [`downmix_sources`] when only the channel count of the configuration
+/// is known (a held frame): the pair is whichever one the program has.
+fn held_sources(
+    num_channels: usize,
+    acmod: u8,
+    lfeon: bool,
+    extra: &[ChannelLocation],
+) -> Result<Vec<usize>, JocRenderError> {
+    if num_channels == 5 {
+        return downmix_sources(0, acmod, lfeon, extra);
+    }
+    downmix_sources(1, acmod, lfeon, extra).or_else(|_| downmix_sources(2, acmod, lfeon, extra))
 }
 
 /// Room position of a single rear-centre source (mono surround, Cs).
@@ -555,192 +925,10 @@ fn speaker_gains(panner: &Panner, speaker: JocSpeaker, gains: &mut [f32; MAX_LAY
     }
 }
 
-/// The OAMD ramp `sample` falls in: the states it runs between and the
-/// position inside it.
-fn ramp_at(
-    frame: &OamdFrame,
-    object: usize,
-    sample: usize,
-) -> (&OamdObjectState, &OamdObjectState, f32) {
-    let mut from = &frame.starting_objects[object];
-    let mut to = from;
-    let mut alpha = 1.0_f32;
-    for update in &frame.updates {
-        let start = usize::from(update.timing.start_sample);
-        if sample < start {
-            break;
-        }
-        to = &update.objects[object];
-        let duration = update.timing.ramp_duration;
-        alpha = if duration == 0 {
-            1.0
-        } else {
-            let elapsed = u16::try_from(sample - start)
-                .unwrap_or(u16::MAX)
-                .min(duration);
-            f32::from(elapsed) / f32::from(duration)
-        };
-        if alpha < 1.0 {
-            break;
-        }
-        from = to;
-    }
-    (from, to, alpha)
-}
-
-/// Panning gains of OAMD object `object` at `sample` over the channels of
-/// a multichannel layout, object gain included.
-fn layout_gains_at(
-    panner: &Panner,
-    frame: &OamdFrame,
-    object: usize,
-    sample: usize,
-) -> [f32; MAX_LAYOUT_CHANNELS] {
-    let (from, to, alpha) = ramp_at(frame, object, sample);
-    let alpha = alpha.clamp(0.0, 1.0);
-    let from_gain = if from.active { from.linear_gain() } else { 0.0 };
-    let to_gain = if to.active { to.linear_gain() } else { 0.0 };
-    let gain = from_gain + (to_gain - from_gain) * alpha;
-    let mut gains = [0.0; MAX_LAYOUT_CHANNELS];
-    if gain == 0.0 || !gain.is_finite() {
-        return gains;
-    }
-    match (frame.kinds[object], frame.labels[object]) {
-        (OamdObjectKind::Bed, Some(speaker)) => speaker_gains(panner, speaker, &mut gains),
-        _ => panner.gains(&PanSource::interpolated(from, to, alpha), &mut gains),
-    }
-    for value in &mut gains {
-        *value *= gain;
-    }
-    gains
-}
-
-fn stereo_gains(from: &OamdObjectState, to: &OamdObjectState, alpha: f32) -> [f32; 2] {
-    let alpha = alpha.clamp(0.0, 1.0);
-    let from_gain = if from.active { from.linear_gain() } else { 0.0 };
-    let to_gain = if to.active { to.linear_gain() } else { 0.0 };
-    let gain = from_gain + (to_gain - from_gain) * alpha;
-    if gain == 0.0 {
-        return [0.0; 2];
-    }
-
-    let x = (from.position[0] + (to.position[0] - from.position[0]) * alpha).clamp(0.0, 1.0);
-    let width = (from.size[0] + (to.size[0] - from.size[0]) * alpha).clamp(0.0, 1.0);
-    let mut left = (x * FRAC_PI_2).cos();
-    let mut right = (x * FRAC_PI_2).sin();
-
-    // Width one approaches an equal diffuse pair; width zero remains a
-    // point source. Renormalize so spreading does not change energy.
-    left += (DIFFUSE_STEREO_GAIN - left) * width;
-    right += (DIFFUSE_STEREO_GAIN - right) * width;
-    let norm = left.hypot(right);
-    if norm > 0.0 {
-        left /= norm;
-        right /= norm;
-    }
-    [left * gain, right * gain]
-}
-
 #[cfg(test)]
 #[allow(clippy::float_cmp)] // Endpoint panning has exact values.
 mod tests {
     use super::*;
-
-    fn object(x: f32, gain_db: Option<f32>, width: f32) -> OamdObjectState {
-        OamdObjectState {
-            active: true,
-            gain_db,
-            priority: 1.0,
-            position: [x, 0.0, 0.0],
-            size: [width, 0.0, 0.0],
-            screen_reference: false,
-            channel_lock: false,
-            zone_constraints: 0,
-            elevation_enabled: true,
-            raw_position: [0; 3],
-        }
-    }
-
-    #[test]
-    fn point_pan_is_equal_power() {
-        let left = stereo_gains(
-            &object(0.0, Some(0.0), 0.0),
-            &object(0.0, Some(0.0), 0.0),
-            1.0,
-        );
-        let center = stereo_gains(
-            &object(0.5, Some(0.0), 0.0),
-            &object(0.5, Some(0.0), 0.0),
-            1.0,
-        );
-        let right = stereo_gains(
-            &object(1.0, Some(0.0), 0.0),
-            &object(1.0, Some(0.0), 0.0),
-            1.0,
-        );
-        assert_eq!(left, [1.0, 0.0]);
-        assert!((center[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1.0e-6);
-        assert!((center[1] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1.0e-6);
-        assert!(right[0].abs() < 1.0e-6);
-        assert!((right[1] - 1.0).abs() < 1.0e-6);
-    }
-
-    #[test]
-    fn gain_and_position_ramp_together() {
-        let from = object(0.0, None, 0.0);
-        let to = object(1.0, Some(0.0), 0.0);
-        let midpoint = stereo_gains(&from, &to, 0.5);
-        let expected = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
-        assert!((midpoint[0] - expected).abs() < 1.0e-6);
-        assert!((midpoint[1] - expected).abs() < 1.0e-6);
-    }
-
-    #[test]
-    fn maps_joc_order_to_eac3_bitstream_order() {
-        assert_eq!(
-            (0..5).map(joc_to_bitstream_channel).collect::<Vec<_>>(),
-            [0, 2, 1, 3, 4]
-        );
-    }
-
-    #[test]
-    fn accepts_frame_local_oamd_ramps_and_rejects_ambiguous_timing() {
-        let mut frame = OamdFrame {
-            kinds: Vec::new(),
-            labels: Vec::new(),
-            starting_objects: Vec::new(),
-            updates: vec![super::super::oamd::OamdUpdateBlock {
-                timing: super::super::oamd::OamdTiming {
-                    start_sample: 0,
-                    ramp_duration: 1536,
-                },
-                objects: Vec::new(),
-            }],
-        };
-        assert_eq!(validate_oamd_timing(&frame), Ok(()));
-
-        frame.updates[0].timing.start_sample = 1;
-        assert!(matches!(
-            validate_oamd_timing(&frame),
-            Err(JocRenderError::Unsupported("cross-frame OAMD ramp"))
-        ));
-
-        frame.updates[0].timing = super::super::oamd::OamdTiming {
-            start_sample: 0,
-            ramp_duration: 1000,
-        };
-        frame.updates.push(super::super::oamd::OamdUpdateBlock {
-            timing: super::super::oamd::OamdTiming {
-                start_sample: 512,
-                ramp_duration: 0,
-            },
-            objects: Vec::new(),
-        });
-        assert!(matches!(
-            validate_oamd_timing(&frame),
-            Err(JocRenderError::Unsupported("overlapping OAMD ramps"))
-        ));
-    }
 
     // --- Layout rendering ------------------------------------------------
 
@@ -914,7 +1102,7 @@ mod tests {
     #[test]
     fn bed_objects_play_from_their_own_speakers() {
         // Elements 9 (L/R), 8 (C), 7 (LFE), 6 (Ls/Rs): objects in order
-        // Ls, Rs, LFE, C, L, R — the JOC objects are the five non-LFE ones.
+        // L, R, C, LFE, Ls, Rs — the JOC objects are the five non-LFE ones.
         let oamd = payload(
             TestProgram::Bed {
                 assignment: 0b11_1100_0000,
@@ -925,7 +1113,7 @@ mod tests {
             0,
         );
         // JOC channel order L, R, C, Ls, Rs.
-        let routing = [3, 4, 2, 0, 1];
+        let routing = [0, 1, 2, 3, 4];
         // Bitstream channel feeding each speaker.
         let expect = [
             (JocSpeaker::Left, 0),
@@ -1041,6 +1229,285 @@ mod tests {
                     "channel {out} sample {sample}: {step}"
                 );
             }
+        }
+    }
+
+    fn power_of(frame: &[f32], channels: usize, out: usize) -> f32 {
+        frame
+            .chunks_exact(channels)
+            .map(|sample| sample[out] * sample[out])
+            .sum()
+    }
+
+    /// Clause 5.3.2: an update block may start late in a frame and ramp
+    /// into the next one. The move starts where it is signalled and
+    /// crosses the frame boundary without a step.
+    #[test]
+    fn an_oamd_ramp_may_cross_the_frame_boundary() {
+        use super::super::oamd::synth::{TestTiming, payload_with};
+        let layout = JocLayout::Surround51;
+        let channels = usize::from(layout.channel_count());
+        let at = |x: i16, timing: TestTiming| {
+            payload_with(
+                TestProgram::Dynamic { lfe: true },
+                1,
+                &[TestObject::at([x, 0, 0])],
+                timing,
+                &[],
+            )
+        };
+        let still = TestTiming::default();
+        // Frame 3: start at sample 1024, ramp over 1536 samples — the
+        // move ends at sample 1024 of frame 4.
+        let late = TestTiming {
+            sample_offset: 0,
+            block_offset_factor: 32,
+            ramp: 2,
+        };
+        let mut renderer = JocRenderer::with_layout(layout);
+        let mut frames = Vec::new();
+        for frame in 0..7 {
+            let oamd = match frame {
+                0..=2 => at(0, still),
+                3 => at(62, late),
+                // Frame 4 repeats nothing new: the same target, reached
+                // by a ramp that takes over from the running one.
+                4 => at(
+                    62,
+                    TestTiming {
+                        sample_offset: 0,
+                        block_offset_factor: 0,
+                        ramp: 1024,
+                    },
+                ),
+                _ => at(62, still),
+            };
+            let metadata = routed_metadata(frame as u16, &oamd, &[0]);
+            frames.push(
+                renderer
+                    .render(&metadata, &program_frame(frame, &[5]), 6, 7, true)
+                    .expect("a ramp across the frame boundary renders"),
+            );
+        }
+        let (l, c, r) = (
+            channel_of(layout, JocSpeaker::Left),
+            channel_of(layout, JocSpeaker::Center),
+            channel_of(layout, JocSpeaker::Right),
+        );
+        // Output sample n of frame 3 is metadata time n − 577: the ramp
+        // starts at output sample 1601 of frame 4's predecessor, i.e.
+        // 65 samples into frame 4. Frame 3 is still all left.
+        assert!(power_of(&frames[3], channels, l) > 20.0);
+        assert!(power_of(&frames[3], channels, r) < 1.0e-3);
+        // Frame 4 carries the first 1471 samples of the move, frame 5
+        // its end; frame 6 is all right.
+        assert!(power_of(&frames[4], channels, c) > 1.0);
+        assert!(power_of(&frames[4], channels, l) > power_of(&frames[4], channels, r));
+        assert!(power_of(&frames[6], channels, r) > 20.0);
+        assert!(power_of(&frames[6], channels, l) < 1.0e-3);
+        assert!(power_of(&frames[6], channels, c) < 1.0e-3);
+        // The middle of the move (metadata sample 1024 + 768 of frame 3)
+        // is output sample 1792 + 577 − 1536 = 833 of frame 4: centre.
+        let window = |frame: &[f32], out: usize| -> f32 {
+            (833 - 48..833 + 48)
+                .map(|sample| frame[sample * channels + out].powi(2))
+                .sum()
+        };
+        assert!(window(&frames[4], c) > 20.0 * window(&frames[4], l));
+        assert!(window(&frames[4], c) > 20.0 * window(&frames[4], r));
+        // No step anywhere, the frame boundaries included.
+        let tone_step = 0.25 * 2.0 * std::f32::consts::PI * 440.0 / 48_000.0;
+        for out in [l, c, r] {
+            let joined: Vec<f32> = frames[3..6]
+                .iter()
+                .flat_map(|frame| frame.chunks_exact(channels).map(move |sample| sample[out]))
+                .collect();
+            for pair in joined.windows(2) {
+                assert!((pair[1] - pair[0]).abs() < 2.0 * tone_step);
+            }
+        }
+    }
+
+    /// A stream joined in its middle never shows `joc_seq_count == 0`:
+    /// rendering starts with the first frame all the same, and a gap in
+    /// the count (a splice) does not stop it.
+    #[test]
+    fn a_stream_joined_mid_sequence_renders() {
+        let layout = JocLayout::Surround714;
+        let channels = usize::from(layout.channel_count());
+        let oamd = payload(
+            TestProgram::Dynamic { lfe: true },
+            1,
+            &[TestObject::at([62, 62, 0])],
+            2,
+        );
+        let mut renderer = JocRenderer::with_layout(layout);
+        let mut last = Vec::new();
+        for (frame, sequence) in [500_u16, 501, 502, 503, 900, 901, 902, 903]
+            .into_iter()
+            .enumerate()
+        {
+            let metadata = routed_metadata(sequence, &oamd, &[0]);
+            last = renderer
+                .render(&metadata, &program_frame(frame, &[5]), 6, 7, true)
+                .expect("render without an initialization frame");
+            if frame == 3 {
+                // The first properties of a stream apply at once (there
+                // is nothing to ramp from): the object is on its
+                // speaker, not on its way from the room centre.
+                let rb = channel_of(layout, JocSpeaker::RightBack);
+                assert!(residual(&last, channels, rb, Some((0, 1.0)), 3) < 1.0e-3);
+            }
+        }
+        let rb = channel_of(layout, JocSpeaker::RightBack);
+        assert!(residual(&last, channels, rb, Some((0, 1.0)), 7) < 1.0e-3);
+    }
+
+    /// A frame whose OAMD payload cannot be parsed keeps the objects
+    /// where they were; a frame with no metadata at all is rendered
+    /// with the matrices of the frame before.
+    #[test]
+    fn damaged_metadata_holds_the_object_presentation() {
+        let layout = JocLayout::Surround714;
+        let channels = usize::from(layout.channel_count());
+        let oamd = payload(
+            TestProgram::Dynamic { lfe: true },
+            1,
+            &[TestObject::at([0, 0, 15])],
+            0,
+        );
+        let tfl = channel_of(layout, JocSpeaker::TopFrontLeft);
+        let mut renderer = JocRenderer::with_layout(layout);
+        // Nothing to hold before the first good frame.
+        assert!(
+            renderer
+                .render_held(&program_frame(0, &[]), 6, 7, true, &[])
+                .is_err()
+        );
+        assert!(
+            renderer
+                .render(
+                    &routed_metadata(0, &[0xff; 3], &[0]),
+                    &program_frame(0, &[]),
+                    6,
+                    7,
+                    true
+                )
+                .is_err()
+        );
+        for frame in 0..8 {
+            let pcm = program_frame(frame, &[]);
+            let rendered = match frame {
+                // A payload with an unsupported OAMD version.
+                4 => {
+                    let rendered = renderer
+                        .render(&routed_metadata(4, &[0xff; 3], &[0]), &pcm, 6, 7, true)
+                        .expect("held properties");
+                    assert!(renderer.last_oamd_error().is_some());
+                    rendered
+                }
+                5 | 6 => renderer
+                    .render_held(&pcm, 6, 7, true, &[])
+                    .expect("held matrices"),
+                _ => {
+                    let rendered = renderer
+                        .render(
+                            &routed_metadata(frame as u16, &oamd, &[0]),
+                            &pcm,
+                            6,
+                            7,
+                            true,
+                        )
+                        .expect("render");
+                    assert!(renderer.last_oamd_error().is_none());
+                    rendered
+                }
+            };
+            if frame >= 3 {
+                let error = residual(&rendered, channels, tfl, Some((0, 1.0)), frame);
+                assert!(error < 1.0e-3, "frame {frame}: residual {error}");
+                let lfe = channel_of(layout, JocSpeaker::Lfe);
+                assert!(residual(&rendered, channels, lfe, Some((5, 1.0)), frame) < 1.0e-3);
+            }
+        }
+    }
+
+    /// The seven-channel downmix configurations (Table 47) take their
+    /// sixth and seventh channel from the dependent substream's
+    /// extension of the program.
+    #[test]
+    fn seven_channel_downmix_reads_the_extension_channels() {
+        use super::super::joc::{
+            parse_ec3_extension_type_a, parse_joc_emdf,
+            synth::{TestJocObject, emdf_container, extension_type_a, joc_payload},
+        };
+        let layout = JocLayout::Surround714;
+        let channels = usize::from(layout.channel_count());
+        let signal = parse_ec3_extension_type_a(&extension_type_a(3))
+            .expect("signal")
+            .expect("extension present");
+        for (config, pair, target) in [
+            (
+                1,
+                [
+                    ChannelLocation::LeftRearSurround,
+                    ChannelLocation::RightRearSurround,
+                ],
+                JocSpeaker::LeftBack,
+            ),
+            (
+                2,
+                [
+                    ChannelLocation::VerticalHeightLeft,
+                    ChannelLocation::VerticalHeightRight,
+                ],
+                JocSpeaker::TopFrontLeft,
+            ),
+        ] {
+            let position = target.room_position();
+            let object = TestObject::at([
+                (position[0] * 62.0) as i16,
+                (position[1] * 62.0) as i16,
+                (position[2] * 15.0) as i16,
+            ]);
+            let oamd = payload(TestProgram::Dynamic { lfe: true }, 1, &[object, object], 0);
+            let mut renderer = JocRenderer::with_layout(layout);
+            let mut last = Vec::new();
+            for frame in 0..4 {
+                // Object 0 from the sixth downmix channel, object 1 from
+                // nothing.
+                let joc = joc_payload(
+                    config,
+                    frame as u32,
+                    &[
+                        Some(TestJocObject::broadband(&[
+                            0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                        ])),
+                        Some(TestJocObject::broadband(&[0.0; 7])),
+                    ],
+                );
+                let metadata =
+                    parse_joc_emdf(&emdf_container(0, &oamd, &joc), signal).expect("metadata");
+                // 3/2 + LFE + the pair: the sixth downmix channel is
+                // program channel 6, carrying the 440 Hz tone.
+                let mut pcm = vec![0.0_f32; FRAME * 8];
+                for sample in 0..FRAME {
+                    pcm[sample * 8 + 6] = program_sample(0, frame * FRAME + sample);
+                }
+                last = renderer
+                    .render_program(&metadata, &pcm, 8, 7, true, &pair)
+                    .expect("seven-channel configuration");
+                // Without the pair in the program there is nothing to
+                // reconstruct from.
+                assert!(
+                    JocRenderer::with_layout(layout)
+                        .render_program(&metadata, &pcm[..FRAME * 6], 6, 7, true, &[])
+                        .is_err()
+                );
+            }
+            let out = channel_of(layout, target);
+            let error = residual(&last, channels, out, Some((0, 1.0)), 3);
+            assert!(error < 2.0e-3, "config {config}: residual {error}");
         }
     }
 

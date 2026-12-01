@@ -50,9 +50,71 @@ pub struct JocMetadata {
     pub(super) num_channels: u8,
     pub(super) clip_gain: f32,
     pub(super) object_updates: Vec<JocObjectUpdate>,
+    /// Padding bits left after `joc_data()` (0..=7).
+    pub(super) joc_padding_bits: u8,
 }
 
 impl JocMetadata {
+    /// Bits of the JOC payload the parse did not consume: its 0..=7
+    /// zero padding bits.
+    #[doc(hidden)]
+    pub fn joc_padding_bits(&self) -> u8 {
+        self.joc_padding_bits
+    }
+
+    /// `joc_clipgain` (clause 6.3.3.2).
+    #[doc(hidden)]
+    pub fn clip_gain(&self) -> f32 {
+        self.clip_gain
+    }
+
+    /// The OAMD payload bytes (EMDF payload id 11).
+    #[doc(hidden)]
+    pub fn oamd_payload(&self) -> &[u8] {
+        &self.oamd_payload
+    }
+
+    /// `joc_num_objects`, `joc_num_channels`, `joc_dmx_config_idx`,
+    /// `joc_seq_count`, `complexity_index_type_a`.
+    #[doc(hidden)]
+    pub fn header(&self) -> (u8, u8, u8, u16, u8) {
+        (
+            self.num_objects,
+            self.num_channels,
+            self.downmix_config,
+            self.sequence_count,
+            self.complexity_index,
+        )
+    }
+
+    /// Per object: `None` when no side information was sent.
+    #[doc(hidden)]
+    pub fn object_parameters(&self) -> Vec<Option<JocObjectParameters<'_>>> {
+        self.object_updates
+            .iter()
+            .map(|update| match update {
+                JocObjectUpdate::Reuse => None,
+                JocObjectUpdate::Parameters {
+                    num_bands,
+                    slope,
+                    coefficients,
+                    ..
+                } => Some(JocObjectParameters {
+                    bands: *num_bands,
+                    steep: *slope,
+                    points: coefficients.len() / (num_bands * usize::from(self.num_channels)),
+                    coefficients,
+                }),
+            })
+            .collect()
+    }
+
+    /// The JOC payload bytes (EMDF payload id 14).
+    #[doc(hidden)]
+    pub fn joc_payload(&self) -> &[u8] {
+        &self.joc_payload
+    }
+
     /// Synthetic 5.X metadata: object `n` is reconstructed from JOC
     /// channel `routing[n] % 5` alone (order L, R, C, Ls, Rs) with unit
     /// gain in every parameter band, and `oamd_payload` carries the
@@ -70,6 +132,7 @@ impl JocMetadata {
             sequence_count,
             num_channels: 5,
             clip_gain: 1.0,
+            joc_padding_bits: 0,
             object_updates: routing
                 .iter()
                 .map(|&channel| {
@@ -85,6 +148,21 @@ impl JocMetadata {
                 .collect(),
         }
     }
+}
+
+/// The side information of one object in one frame, for inspection
+/// tools.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)]
+pub struct JocObjectParameters<'a> {
+    /// `joc_num_bands`.
+    pub bands: usize,
+    /// `joc_slope_idx == 1`.
+    pub steep: bool,
+    /// `joc_num_dpoints`.
+    pub points: usize,
+    /// Dequantized coefficients, `[data point][channel][band]`.
+    pub coefficients: &'a [f32],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -183,12 +261,16 @@ pub fn parse_joc_emdf(container: &[u8], signal: JocSignal) -> Result<JocMetadata
     if u16::from_be_bytes([container[0], container[1]]) != EMDF_SYNCWORD as u16 {
         return Err(JocParseError::Invalid("EMDF syncword"));
     }
+    // The container may be followed by other reserved data in the same
+    // field; it cannot run past it.
     let declared_body_len = usize::from(u16::from_be_bytes([container[2], container[3]]));
-    if declared_body_len != container.len() - EMDF_SYNC_HEADER_BYTES {
+    if declared_body_len > container.len() - EMDF_SYNC_HEADER_BYTES {
         return Err(JocParseError::Invalid("EMDF container length"));
     }
 
-    let mut bits = BitCursor::new(&container[EMDF_SYNC_HEADER_BYTES..]);
+    let mut bits = BitCursor::new(
+        &container[EMDF_SYNC_HEADER_BYTES..EMDF_SYNC_HEADER_BYTES + declared_body_len],
+    );
     let mut version = bits.read(2, "EMDF version")?;
     if version == 3 {
         version = version
@@ -263,20 +345,19 @@ pub fn parse_joc_emdf(container: &[u8], signal: JocSignal) -> Result<JocMetadata
     }
     let oamd = oamd.ok_or(JocParseError::Invalid("missing OAMD payload"))?;
     let joc = joc.ok_or(JocParseError::Invalid("missing JOC payload"))?;
-    validate_joc_payload_config(&oamd.config)?;
-    validate_joc_payload_config(&joc.config)?;
-
-    let oamd_group = oamd
-        .config
-        .group_id
-        .ok_or(JocParseError::Invalid("missing OAMD group id"))?;
-    let joc_group = joc
-        .config
-        .group_id
-        .ok_or(JocParseError::Invalid("missing JOC group id"))?;
-    if oamd_group != joc_group {
+    // Table 56 fixes the payload configuration (group id present and
+    // equal for the two payloads, no duration, frame-aligned, priority
+    // 0). Only what decoding depends on is enforced: two payloads that
+    // name different groups do not belong together. Deployed streams
+    // deviate in the transcoding fields (frame alignment, priority).
+    let oamd_group = oamd.config.group_id;
+    let joc_group = joc.config.group_id;
+    if let (Some(oamd_group), Some(joc_group)) = (oamd_group, joc_group)
+        && oamd_group != joc_group
+    {
         return Err(JocParseError::Invalid("OAMD/JOC group id mismatch"));
     }
+    let joc_group = joc_group.or(oamd_group).unwrap_or(0);
 
     let decoded = parse_joc_payload(&joc.data)?;
     Ok(JocMetadata {
@@ -291,6 +372,7 @@ pub fn parse_joc_emdf(container: &[u8], signal: JocSignal) -> Result<JocMetadata
         num_channels: decoded.num_channels,
         clip_gain: decoded.clip_gain,
         object_updates: decoded.object_updates,
+        joc_padding_bits: decoded.padding_bits,
     })
 }
 
@@ -357,32 +439,6 @@ fn parse_payload_config(bits: &mut BitCursor<'_>) -> Result<EmdfPayloadConfig, J
     })
 }
 
-fn validate_joc_payload_config(config: &EmdfPayloadConfig) -> Result<(), JocParseError> {
-    let aligned_profile = config.frame_aligned == Some(true)
-        && config.priority == Some(0)
-        && config.processing_allowed == Some(0);
-    // Commercial EC-3/JOC files also use the base EMDF frame-alignment defaults,
-    // omitting the transcode fields. Their payload cadence is still one container
-    // per E-AC-3 frame, as required by TS 103 420.
-    let deployed_default_profile = config.frame_aligned == Some(false)
-        && config.priority.is_none()
-        && config.processing_allowed.is_none();
-    if config.sample_offset.is_some()
-        || config.duration.is_some()
-        || config.group_id.is_none()
-        || config.discard_unknown
-        || config.codec_data.is_some_and(|codec_data| codec_data != 0)
-        || config.create_duplicate
-        || config.remove_duplicate
-        || !(aligned_profile || deployed_default_profile)
-    {
-        return Err(JocParseError::Invalid(
-            "JOC/OAMD EMDF payload configuration",
-        ));
-    }
-    Ok(())
-}
-
 fn parse_protection_and_padding(bits: &mut BitCursor<'_>) -> Result<(), JocParseError> {
     let primary_code = bits.read(2, "EMDF primary protection length")?;
     let secondary_code = bits.read(2, "EMDF secondary protection length")?;
@@ -401,11 +457,8 @@ fn parse_protection_and_padding(bits: &mut BitCursor<'_>) -> Result<(), JocParse
     };
     bits.skip(primary_bits, "EMDF primary protection data")?;
     bits.skip(secondary_bits, "EMDF secondary protection data")?;
-    while bits.remaining() > 0 {
-        if bits.read(1, "EMDF padding")? != 0 {
-            return Err(JocParseError::Invalid("non-zero EMDF padding"));
-        }
-    }
+    // The protection data is not verified (the keyed algorithm is not
+    // public); whatever follows inside the declared length is padding.
     Ok(())
 }
 
@@ -418,6 +471,7 @@ struct ParsedJocFrame {
     num_channels: u8,
     clip_gain: f32,
     object_updates: Vec<JocObjectUpdate>,
+    padding_bits: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -507,6 +561,7 @@ fn parse_joc_payload(payload: &[u8]) -> Result<ParsedJocFrame, JocParseError> {
     if bits.remaining() > 7 {
         return Err(JocParseError::Invalid("JOC trailing data"));
     }
+    let padding_bits = bits.remaining() as u8;
     while bits.remaining() > 0 {
         if bits.read(1, "JOC padding")? != 0 {
             return Err(JocParseError::Invalid("non-zero JOC padding"));
@@ -521,6 +576,7 @@ fn parse_joc_payload(payload: &[u8]) -> Result<ParsedJocFrame, JocParseError> {
         num_channels,
         clip_gain,
         object_updates,
+        padding_bits,
     })
 }
 
@@ -757,6 +813,283 @@ fn read_bits_at(data: &[u8], start_bit: usize, width: usize) -> Option<u32> {
     Some(value)
 }
 
+/// Synthetic JOC payloads and EMDF containers: the writer behind the
+/// tests of the whole object-audio chain (no encoder for this side
+/// information exists in the crate; the payloads are assembled from the
+/// clause 6.2 syntax and the Annex A code tables).
+// internal — exposed for tests/fuzz/benches; not part of the stable API
+#[doc(hidden)]
+pub mod synth {
+    use super::{
+        EMDF_SYNCWORD, JOC_BAND_COUNTS, JOC_HUFF_CODE_5CH_POS_INDEX_SPARSE,
+        JOC_HUFF_CODE_7CH_POS_INDEX_SPARSE, JOC_HUFF_CODE_COARSE_COEFF_SPARSE,
+        JOC_HUFF_CODE_COARSE_GENERIC, JOC_HUFF_CODE_FINE_COEFF_SPARSE, JOC_HUFF_CODE_FINE_GENERIC,
+        JOC_PAYLOAD_ID, OAMD_PAYLOAD_ID,
+    };
+
+    /// The side information of one object in one frame.
+    #[derive(Clone, Debug)]
+    pub struct TestJocObject {
+        /// `joc_num_bands_idx` (0..=7: 1, 3, 5, 7, 9, 12, 15 or 23 bands).
+        pub bands_idx: usize,
+        /// `joc_num_quant_idx`: the 192-step quantizer when set.
+        pub fine: bool,
+        /// `b_joc_sparse`: one channel per band (the largest coefficient
+        /// of each band is kept).
+        pub sparse: bool,
+        /// `joc_offset_ts` of each data point for a steep transition;
+        /// `None` for linear interpolation.
+        pub steep_offsets: Option<Vec<u8>>,
+        /// One or two data points, each `[channel][band]` flattened.
+        pub points: Vec<Vec<f32>>,
+    }
+
+    impl TestJocObject {
+        /// A one-band, one-data-point, smoothly interpolated matrix row:
+        /// one coefficient per downmix channel.
+        pub fn broadband(coefficients: &[f32]) -> Self {
+            Self {
+                bands_idx: 0,
+                fine: true,
+                sparse: false,
+                steep_offsets: None,
+                points: vec![coefficients.to_vec()],
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct BitWriter {
+        bits: Vec<bool>,
+    }
+
+    impl BitWriter {
+        fn write(&mut self, value: u32, width: usize) {
+            for shift in (0..width).rev() {
+                self.bits.push((value >> shift) & 1 != 0);
+            }
+        }
+
+        /// `variable_bits(width)` of TS 102 366 clause H.2.2.2.1.
+        fn write_variable(&mut self, value: u32, width: usize) {
+            // Number of groups: the largest count whose offset fits.
+            let mut groups = 1;
+            let mut offset = 0_u64;
+            loop {
+                let next = offset + (1_u64 << (width * groups));
+                if u64::from(value) < next {
+                    break;
+                }
+                offset = next;
+                groups += 1;
+            }
+            let encoded = u64::from(value) - offset;
+            for group in (0..groups).rev() {
+                let part = (encoded >> (width * group)) & ((1 << width) - 1);
+                self.write(part as u32, width);
+                self.write(u32::from(group != 0), 1);
+            }
+        }
+
+        fn into_bytes(mut self) -> Vec<u8> {
+            while !self.bits.len().is_multiple_of(8) {
+                self.bits.push(false);
+            }
+            self.bits
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|byte| {
+                    byte.iter()
+                        .fold(0_u8, |value, bit| (value << 1) | u8::from(*bit))
+                })
+                .collect()
+        }
+    }
+
+    /// The codeword of every symbol of a clause 6.6.3 code tree.
+    fn codewords(table: &[[i16; 2]]) -> Vec<Vec<bool>> {
+        let mut codes = Vec::new();
+        let mut stack = vec![(0_usize, Vec::new())];
+        while let Some((node, prefix)) = stack.pop() {
+            for (bit, &next) in table[node].iter().enumerate() {
+                let mut code: Vec<bool> = prefix.clone();
+                code.push(bit != 0);
+                if next > 0 {
+                    stack.push((next as usize, code));
+                } else if next < 0 {
+                    let symbol = (-i32::from(next) - 1) as usize;
+                    if codes.len() <= symbol {
+                        codes.resize(symbol + 1, Vec::new());
+                    }
+                    codes[symbol] = code;
+                }
+            }
+        }
+        codes
+    }
+
+    fn write_symbol(writer: &mut BitWriter, codes: &[Vec<bool>], symbol: usize) {
+        writer.bits.extend_from_slice(&codes[symbol]);
+    }
+
+    /// A `joc()` payload (clause 6.2) for `objects` (`None`: no side
+    /// information for that object in this frame).
+    pub fn joc_payload(
+        downmix_config: u32,
+        sequence_count: u32,
+        objects: &[Option<TestJocObject>],
+    ) -> Vec<u8> {
+        let channels: usize = if matches!(downmix_config, 0 | 3) {
+            5
+        } else {
+            7
+        };
+        let mut writer = BitWriter::default();
+        writer.write(downmix_config, 3);
+        writer.write(objects.len().clamp(1, 16) as u32 - 1, 6);
+        writer.write(0, 3); // joc_ext_config_idx
+        writer.write(4, 3); // joc_clipgain_x_bits: unity
+        writer.write(0, 5); // joc_clipgain_y_bits
+        writer.write(sequence_count & 0x3ff, 10);
+        for object in objects {
+            let Some(object) = object else {
+                writer.write(0, 1);
+                continue;
+            };
+            writer.write(1, 1); // b_joc_obj_present
+            writer.write(object.bands_idx as u32, 3);
+            writer.write(u32::from(object.sparse), 1);
+            writer.write(u32::from(object.fine), 1);
+            writer.write(u32::from(object.steep_offsets.is_some()), 1);
+            writer.write(object.points.len() as u32 - 1, 1);
+            if let Some(offsets) = &object.steep_offsets {
+                for &offset in offsets.iter().take(object.points.len()) {
+                    writer.write(u32::from(offset.clamp(1, 32)) - 1, 5);
+                }
+            }
+        }
+        for object in objects.iter().flatten() {
+            let bands = JOC_BAND_COUNTS[object.bands_idx];
+            let steps: i32 = if object.fine { 192 } else { 96 };
+            // Pseudocode 5 inverted.
+            let scale = 4096.0 * if object.fine { 2.0 } else { 1.0 } / 820.0;
+            let quantize = |value: f32| -> i32 {
+                ((value * scale).round() as i32 + steps / 2).clamp(0, steps - 1)
+            };
+            for point in &object.points {
+                if object.sparse {
+                    let position_codes = codewords(if channels == 5 {
+                        JOC_HUFF_CODE_5CH_POS_INDEX_SPARSE
+                    } else {
+                        JOC_HUFF_CODE_7CH_POS_INDEX_SPARSE
+                    });
+                    let vector_codes = codewords(if object.fine {
+                        JOC_HUFF_CODE_FINE_COEFF_SPARSE
+                    } else {
+                        JOC_HUFF_CODE_COARSE_COEFF_SPARSE
+                    });
+                    let offset: i32 = if object.fine { 100 } else { 50 };
+                    // The channel each band keeps.
+                    let active: Vec<usize> = (0..bands)
+                        .map(|band| {
+                            (0..channels)
+                                .max_by(|&a, &b| {
+                                    point[a * bands + band]
+                                        .abs()
+                                        .total_cmp(&point[b * bands + band].abs())
+                                })
+                                .unwrap_or(0)
+                        })
+                        .collect();
+                    // Pseudocode 2: the transmitted index of a band adds
+                    // to the transmitted index of the band before.
+                    let mut indices = vec![active[0]];
+                    writer.write(active[0] as u32, 3);
+                    for band in 1..bands {
+                        let index =
+                            (active[band] + channels - indices[band - 1] % channels) % channels;
+                        indices.push(index);
+                        write_symbol(&mut writer, &position_codes, index);
+                    }
+                    let mut previous = vec![offset; channels];
+                    for band in 0..bands {
+                        let target = quantize(point[active[band] * bands + band]);
+                        let base = if band == 0 {
+                            offset
+                        } else {
+                            previous[active[band]]
+                        };
+                        let symbol = (target - base).rem_euclid(steps);
+                        write_symbol(&mut writer, &vector_codes, symbol as usize);
+                        previous.fill(offset);
+                        previous[active[band]] = target;
+                    }
+                } else {
+                    let codes = codewords(if object.fine {
+                        JOC_HUFF_CODE_FINE_GENERIC
+                    } else {
+                        JOC_HUFF_CODE_COARSE_GENERIC
+                    });
+                    for channel in 0..channels {
+                        let mut previous = steps / 2;
+                        for band in 0..bands {
+                            let target = quantize(point[channel * bands + band]);
+                            let symbol = (target - previous).rem_euclid(steps);
+                            write_symbol(&mut writer, &codes, symbol as usize);
+                            previous = target;
+                        }
+                    }
+                }
+            }
+        }
+        writer.into_bytes()
+    }
+
+    /// An EMDF container (TS 102 366 clause H.2) holding one OAMD and
+    /// one JOC payload with the Table 56 payload configuration.
+    pub fn emdf_container(group_id: u32, oamd: &[u8], joc: &[u8]) -> Vec<u8> {
+        let mut body = BitWriter::default();
+        body.write(0, 2); // emdf_version
+        body.write(0, 3); // key_id
+        for (id, data) in [(OAMD_PAYLOAD_ID, oamd), (JOC_PAYLOAD_ID, joc)] {
+            body.write(id, 5);
+            body.write(0, 1); // smploffste
+            body.write(0, 1); // duratione
+            body.write(1, 1); // groupide
+            body.write_variable(group_id, 2);
+            body.write(1, 1); // codecdatae
+            body.write(0, 8);
+            body.write(0, 1); // discard_unknown_payload
+            body.write(1, 1); // payload_frame_aligned
+            body.write(0, 1); // create_duplicate
+            body.write(0, 1); // remove_duplicate
+            body.write(0, 5); // priority
+            body.write(0, 2); // proc_allowed
+            body.write_variable(data.len() as u32, 8);
+            for &byte in data {
+                body.write(u32::from(byte), 8);
+            }
+        }
+        body.write(0, 5); // container end
+        body.write(1, 2); // 8-bit primary protection
+        body.write(0, 2); // no secondary protection
+        body.write(0, 8);
+        let body = body.into_bytes();
+        let mut container = Vec::with_capacity(4 + body.len());
+        container.extend_from_slice(&(EMDF_SYNCWORD as u16).to_be_bytes());
+        container.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        container.extend(body);
+        container
+    }
+
+    /// The `addbsi` bytes of clause 8.3: `flag_ec3_extension_type_a`
+    /// and `complexity_index_type_a`.
+    pub fn extension_type_a(complexity_index: u8) -> Vec<u8> {
+        vec![1, complexity_index]
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::float_cmp)] // Synthetic bitstreams decode to exact table values.
 mod tests {
@@ -860,6 +1193,164 @@ mod tests {
             let _ = parse_ec3_extension_type_a(&data);
             let _ = parse_joc_emdf(&data, signal);
         }
+    }
+
+    const SIGNAL: JocSignal = JocSignal {
+        complexity_index: 3,
+    };
+
+    /// The synthetic writer and the parser agree on the clause 6.2
+    /// syntax, the Annex A codes and the clause 6.6.2 / 6.6.4 decoding:
+    /// dense matrices in both quantizers, two data points, steep
+    /// offsets, an object without side information.
+    #[test]
+    fn dense_side_information_round_trips_through_the_container() {
+        use super::synth::{TestJocObject, emdf_container, joc_payload};
+        // 12 bands, coefficients on the quantizer grids.
+        let fine: Vec<f32> = (0..5 * 12)
+            .map(|index| (index as f32 * 7.0 % 41.0 - 20.0) * 820.0 / 8192.0)
+            .collect();
+        let coarse_a: Vec<f32> = (0..5 * 3)
+            .map(|index| (index as f32 * 5.0 % 23.0 - 11.0) * 820.0 / 4096.0)
+            .collect();
+        let coarse_b: Vec<f32> = coarse_a.iter().map(|value| -value).collect();
+        let objects = [
+            Some(TestJocObject {
+                bands_idx: 5,
+                fine: true,
+                sparse: false,
+                steep_offsets: None,
+                points: vec![fine.clone()],
+            }),
+            None,
+            Some(TestJocObject {
+                bands_idx: 1,
+                fine: false,
+                sparse: false,
+                steep_offsets: Some(vec![4, 19]),
+                points: vec![coarse_a.clone(), coarse_b.clone()],
+            }),
+        ];
+        let joc = joc_payload(3, 77, &objects);
+        // Reserved data may follow the container inside the skip field.
+        let mut field = emdf_container(1, &[0x40], &joc);
+        field.extend_from_slice(&[0xde, 0xad]);
+        let metadata = parse_joc_emdf(&field, SIGNAL).expect("parse");
+        assert_eq!(metadata.header(), (3, 5, 3, 77, 3));
+        assert!(metadata.joc_padding_bits() < 8);
+        let parameters = metadata.object_parameters();
+        let first = parameters[0].expect("object 0 present");
+        assert_eq!((first.bands, first.steep, first.points), (12, false, 1));
+        for (got, want) in first.coefficients.iter().zip(&fine) {
+            assert!((got - want).abs() < 1.0e-5, "{got} vs {want}");
+        }
+        assert!(parameters[1].is_none());
+        let third = parameters[2].expect("object 2 present");
+        assert_eq!((third.bands, third.steep, third.points), (3, true, 2));
+        for (got, want) in third
+            .coefficients
+            .iter()
+            .zip(coarse_a.iter().chain(&coarse_b))
+        {
+            assert!((got - want).abs() < 1.0e-5, "{got} vs {want}");
+        }
+        assert!(matches!(
+            &metadata.object_updates[2],
+            JocObjectUpdate::Parameters { offsets, .. } if offsets == &[4, 19]
+        ));
+
+        // A container that claims more bytes than the field holds.
+        let short = &field[..field.len() - 6];
+        assert!(parse_joc_emdf(short, SIGNAL).is_err());
+    }
+
+    /// Sparse side information (pseudocode 2): one channel per band
+    /// carries the coefficient; every other channel takes the `offset`
+    /// value of the pseudocode, which is two (coarse) or four (fine)
+    /// quantizer steps above zero.
+    #[test]
+    fn sparse_side_information_round_trips() {
+        use super::synth::{TestJocObject, emdf_container, joc_payload};
+        for (fine, channels, config) in [(false, 5, 0), (true, 5, 3), (false, 7, 1), (true, 7, 2)] {
+            let bands = 7;
+            let step = 820.0 / 4096.0 / if fine { 2.0 } else { 1.0 };
+            // Band b keeps channel (2 b + 1) mod channels.
+            let mut point = vec![0.0_f32; channels * bands];
+            for band in 0..bands {
+                point[(2 * band + 1) % channels * bands + band] = (band as f32 * 3.0 + 9.0) * step;
+            }
+            let joc = joc_payload(
+                config,
+                1,
+                &[Some(TestJocObject {
+                    bands_idx: 3,
+                    fine,
+                    sparse: true,
+                    steep_offsets: None,
+                    points: vec![point.clone()],
+                })],
+            );
+            let metadata =
+                parse_joc_emdf(&emdf_container(0, &[0x40], &joc), SIGNAL).expect("parse sparse");
+            assert_eq!(usize::from(metadata.num_channels), channels);
+            let parameters = metadata.object_parameters()[0].expect("present");
+            let rest = if fine { 4.0 } else { 2.0 } * step;
+            for channel in 0..channels {
+                for band in 0..bands {
+                    let got = parameters.coefficients[channel * bands + band];
+                    let want = if channel == (2 * band + 1) % channels {
+                        point[channel * bands + band]
+                    } else {
+                        rest
+                    };
+                    assert!(
+                        (got - want).abs() < 1.0e-5,
+                        "fine={fine} ch{channel} band{band}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Table 56 fixes the EMDF payload configuration; streams in the
+    /// field deviate in the transcoding fields, which decoding does not
+    /// depend on.
+    #[test]
+    fn payload_configuration_deviations_are_tolerated() {
+        let mut body = TestBitWriter::default();
+        body.write(0, 2); // emdf_version
+        body.write(0, 3); // key_id
+        let joc = super::synth::joc_payload(0, 0, &[None]);
+        for (id, data) in [
+            (OAMD_PAYLOAD_ID, &[0x40_u8][..]),
+            (JOC_PAYLOAD_ID, &joc[..]),
+        ] {
+            body.write(id, 5);
+            body.write(0, 1); // no sample offset
+            body.write(0, 1); // no duration
+            body.write(1, 1); // group id
+            body.write_variable(2, 2);
+            body.write(0, 1); // no codec data
+            body.write(0, 1); // retain unknown payload
+            body.write(0, 1); // not frame aligned: no priority fields
+            body.write_variable(data.len() as u32, 8);
+            for byte in data {
+                body.write(u32::from(*byte), 8);
+            }
+        }
+        body.write(0, 5); // container end
+        body.write(2, 2); // 32-bit primary protection
+        body.write(1, 2); // 8-bit secondary protection
+        body.write(0xdead_beef, 32);
+        body.write(0x7f, 8);
+        body.write(0b101, 3); // stray bits before the byte boundary
+        let body = body.into_bytes();
+        let mut container = (EMDF_SYNCWORD as u16).to_be_bytes().to_vec();
+        container.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        container.extend(body);
+        let metadata = parse_joc_emdf(&container, SIGNAL).expect("parse");
+        assert_eq!(metadata.group_id, 2);
+        assert_eq!(metadata.num_objects, 1);
     }
 
     fn make_test_emdf(

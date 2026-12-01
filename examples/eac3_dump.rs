@@ -46,4 +46,21 @@ fn main() {
             Err(e) => eprintln!("  err {e}"),
         }
     }
+    // Coding-tool statistics over the whole stream.
+    let mut state = Eac3DecoderState::default();
+    let mut errors = 0;
+    for &(start, len) in &frames {
+        if decode_eac3_packet(&mut state, &data[start..start + len]).is_err() {
+            errors += 1;
+        }
+    }
+    let (independent, dependent) = state.tool_stats();
+    println!("independent substream: {independent:#?}");
+    if dependent.frames != 0 {
+        println!("dependent substreams: {dependent:#?}");
+    }
+    println!(
+        "packets rejected: {errors}, frames concealed: {}",
+        state.frames_zero_filled
+    );
 }

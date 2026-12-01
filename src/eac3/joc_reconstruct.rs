@@ -35,6 +35,8 @@ pub(super) struct JocMatrixFrame {
     num_objects: usize,
     num_channels: usize,
     values: Vec<f32>,
+    /// `[object][channel]`: every coefficient of the frame is zero.
+    zero: Vec<bool>,
 }
 
 impl JocMatrixFrame {
@@ -64,10 +66,35 @@ impl JocMatrixFrame {
         &self.values[start..start + QMF_SUBBANDS]
     }
 
+    /// Whether `channel` contributes nothing to `object` in this frame.
+    pub(super) fn is_zero(&self, object: usize, channel: usize) -> bool {
+        self.zero[object * self.num_channels + channel]
+    }
+
     fn index(&self, object: usize, timeslot: usize, channel: usize, subband: usize) -> usize {
         (((object * QMF_TIMESLOTS_PER_EAC3_FRAME + timeslot) * self.num_channels + channel)
             * QMF_SUBBANDS)
             + subband
+    }
+}
+
+impl JocMatrixFrame {
+    fn mark_zero_rows(&mut self) {
+        let mut zero = vec![true; self.num_objects * self.num_channels];
+        for object in 0..self.num_objects {
+            for timeslot in 0..QMF_TIMESLOTS_PER_EAC3_FRAME {
+                for channel in 0..self.num_channels {
+                    let start = self.index(object, timeslot, channel, 0);
+                    if self.values[start..start + QMF_SUBBANDS]
+                        .iter()
+                        .any(|&value| value != 0.0)
+                    {
+                        zero[object * self.num_channels + channel] = false;
+                    }
+                }
+            }
+        }
+        self.zero = zero;
     }
 }
 
@@ -136,6 +163,7 @@ impl JocMatrixDecoder {
             num_objects,
             num_channels,
             values: vec![0.0; coefficient_count],
+            zero: Vec::new(),
         };
 
         for (object, update) in metadata.object_updates.iter().enumerate() {
@@ -200,7 +228,40 @@ impl JocMatrixDecoder {
             }
         }
 
+        frame.mark_zero_rows();
         Ok(frame)
+    }
+
+    /// One frame of the matrices the last frame ended on: the stand-in
+    /// for a frame whose side information is missing. The frame still
+    /// counts in the sequence (clause 6.3.3.3), so the stream that
+    /// resumes after it is not taken for a splice.
+    pub(super) fn hold(&mut self) -> JocMatrixFrame {
+        self.last_sequence = self
+            .last_sequence
+            .map(|sequence| if sequence == 1023 { 1 } else { sequence + 1 });
+        let (num_objects, num_channels) = self.previous_shape.unwrap_or((0, 5));
+        let mut frame = JocMatrixFrame {
+            num_objects,
+            num_channels,
+            values: vec![
+                0.0;
+                num_objects * QMF_TIMESLOTS_PER_EAC3_FRAME * num_channels * QMF_SUBBANDS
+            ],
+            zero: Vec::new(),
+        };
+        for object in 0..num_objects {
+            for channel in 0..num_channels {
+                let previous = Self::previous_index(object, channel, 0);
+                let row = &self.previous[previous..previous + QMF_SUBBANDS];
+                for timeslot in 0..QMF_TIMESLOTS_PER_EAC3_FRAME {
+                    let start = frame.index(object, timeslot, channel, 0);
+                    frame.values[start..start + QMF_SUBBANDS].copy_from_slice(row);
+                }
+            }
+        }
+        frame.mark_zero_rows();
+        frame
     }
 
     fn previous_index(object: usize, channel: usize, subband: usize) -> usize {
@@ -385,6 +446,7 @@ mod tests {
             sequence_count,
             num_channels: 5,
             clip_gain: 1.0,
+            joc_padding_bits: 0,
             object_updates: vec![update],
         }
     }
