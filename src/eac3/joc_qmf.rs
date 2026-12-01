@@ -272,4 +272,49 @@ mod tests {
             best.2,
         );
     }
+
+    /// Multiplying every subband sample by −i delays the real signal by
+    /// a quarter cycle (the operation the renderer uses to re-align a
+    /// phase-shifted surround pair) — exactly enough above the lowest
+    /// subband, approximately inside it.
+    #[test]
+    fn rotating_the_subband_samples_shifts_the_phase_by_a_quarter_cycle() {
+        const BLOCKS: usize = 80;
+        for (frequency, tolerance) in [(1000.0_f64, 0.01), (5321.0, 0.01), (120.0, 0.35)] {
+            let mut analysis = QmfAnalysis::default();
+            let mut synthesis = QmfSynthesis::default();
+            let mut output = Vec::with_capacity(BLOCKS * QMF_SUBBANDS);
+            for block in 0..BLOCKS {
+                let mut pcm = [0.0_f32; QMF_SUBBANDS];
+                for (index, value) in pcm.iter_mut().enumerate() {
+                    let time = (block * QMF_SUBBANDS + index) as f64;
+                    *value = (2.0 * PI * frequency * time / 48_000.0).sin() as f32;
+                }
+                let mut bands = analysis.process(&pcm);
+                for value in &mut bands {
+                    *value = Complex32 {
+                        re: value.im,
+                        im: -value.re,
+                    };
+                }
+                output.extend(synthesis.process(&bands));
+            }
+            // Past the start-up: the input delayed by the filter-bank
+            // pair and shifted by −90° is −cos.
+            let mut error = 0.0_f64;
+            let mut power = 0.0_f64;
+            for (time, &value) in output.iter().enumerate().skip(2000) {
+                let phase =
+                    2.0 * PI * frequency * (time - QMF_RECONSTRUCTION_DELAY) as f64 / 48_000.0;
+                let want = -phase.cos();
+                error += (f64::from(value) - want).powi(2);
+                power += want * want;
+            }
+            assert!(
+                error / power < tolerance,
+                "{frequency} Hz: relative error {}",
+                error / power
+            );
+        }
+    }
 }

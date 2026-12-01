@@ -37,6 +37,8 @@ const LFE_STEREO_GAIN: f32 = 0.5;
 /// update blocks start on multiples of 32 samples (clause 5.6.2.5).
 const GAIN_GRID: usize = 32;
 const GAIN_KNOTS: usize = SAMPLES_PER_JOC_FRAME / GAIN_GRID + 1;
+/// First surround channel of the JOC downmix order `L, R, C, Ls, Rs`.
+const FIRST_SURROUND: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 // internal — exposed for tests/fuzz; not part of the stable API
@@ -184,6 +186,9 @@ pub struct JocRenderer {
     last_oamd_error: Option<OamdParseError>,
     knots: Vec<[f32; MAX_LAYOUT_CHANNELS]>,
     inputs: Vec<[Complex32; QMF_SUBBANDS]>,
+    /// The downmix is one "with 90 degree phase shift" (Table 47,
+    /// `joc_dmx_config_idx` 3 and 4): see [`Self::synthesize`].
+    surround_quadrature: bool,
 }
 
 impl Default for JocRenderer {
@@ -217,6 +222,7 @@ impl JocRenderer {
             last_oamd_error: None,
             knots: Vec::new(),
             inputs: Vec::new(),
+            surround_quadrature: false,
         }
     }
 
@@ -384,6 +390,7 @@ impl JocRenderer {
             self.schedule(&frame);
             self.last_oamd = Some(frame);
         }
+        self.surround_quadrature = matches!(metadata.downmix_config, 3 | 4);
         Ok(self.synthesize(&matrices, pcm, source_channels, &sources, lfeon))
     }
 
@@ -528,6 +535,21 @@ impl JocRenderer {
 
     /// Filter-bank analysis, clause 6.6.6 reconstruction, synthesis and
     /// the mix of the object essences into the layout.
+    ///
+    /// In the downmixes "with 90 degree phase shift" (Table 47) the
+    /// surround pair leads the front channels by a quarter cycle at
+    /// every frequency, while the transmitted reconstruction
+    /// coefficients combine front and surround channels as if they were
+    /// in phase. TS 103 420 does not say what a decoder does with the
+    /// shift; observed on a professionally encoded stream of that
+    /// configuration, an object's front and surround copies are in
+    /// exact quadrature in every subband, and its matrix rows satisfy
+    /// "sum of coefficient × downmix gain = 1" only for a coherent sum.
+    /// The surround pair is therefore rotated back by a quarter cycle —
+    /// each complex subband sample multiplied by −i — before the matrix.
+    /// (In the lowest subband, below about 190 Hz, a rotation of the
+    /// complex sample is only approximately a phase shift of the real
+    /// signal.)
     fn synthesize(
         &mut self,
         matrices: &JocMatrixFrame,
@@ -556,6 +578,16 @@ impl JocRenderer {
                     *value = *sample;
                 }
                 *input = analysis.process(&block);
+            }
+            if self.surround_quadrature {
+                for input in inputs.iter_mut().skip(FIRST_SURROUND).take(2) {
+                    for value in input.iter_mut() {
+                        *value = Complex32 {
+                            re: value.im,
+                            im: -value.re,
+                        };
+                    }
+                }
             }
 
             for (object, synthesis) in self.syntheses.iter_mut().enumerate() {
@@ -1509,6 +1541,77 @@ mod tests {
             let error = residual(&last, channels, out, Some((0, 1.0)), 3);
             assert!(error < 2.0e-3, "config {config}: residual {error}");
         }
+    }
+
+    /// Downmix configuration 3 ("5.X with 90 degree phase shift"): an
+    /// object that the downmix carries in a front channel and, a quarter
+    /// cycle ahead, in a surround channel is reconstructed coherently —
+    /// at its own level, not 3 dB below it.
+    #[test]
+    fn quadrature_surrounds_are_aligned_before_the_matrix() {
+        use super::super::joc::{
+            parse_ec3_extension_type_a, parse_joc_emdf,
+            synth::{TestJocObject, emdf_container, extension_type_a, joc_payload},
+        };
+        let layout = JocLayout::Surround714;
+        let channels = usize::from(layout.channel_count());
+        let signal = parse_ec3_extension_type_a(&extension_type_a(2))
+            .expect("signal")
+            .expect("extension present");
+        // The object sits on the top front right speaker.
+        let oamd = payload(
+            TestProgram::Dynamic { lfe: true },
+            1,
+            &[TestObject::at([62, 0, 15])],
+            0,
+        );
+        let amplitude = 0.25_f32;
+        let power = |config: u32, lead: f32| -> f32 {
+            let mut renderer = JocRenderer::with_layout(layout);
+            let mut last = Vec::new();
+            for frame in 0..5 {
+                // Half the object in R, half in Rs, each restored with a
+                // coefficient of one (downmix order L, R, C, Ls, Rs).
+                let joc = joc_payload(
+                    config,
+                    frame as u32,
+                    &[Some(TestJocObject::broadband(&[0.0, 1.0, 0.0, 0.0, 1.0]))],
+                );
+                let metadata =
+                    parse_joc_emdf(&emdf_container(0, &oamd, &joc), signal).expect("metadata");
+                // Bitstream order L, C, R, Ls, Rs, LFE.
+                let mut pcm = vec![0.0_f32; FRAME * 6];
+                for sample in 0..FRAME {
+                    let phase =
+                        std::f32::consts::TAU * 1000.0 * (frame * FRAME + sample) as f32 / 48_000.0;
+                    pcm[sample * 6 + 2] = 0.5 * amplitude * phase.sin();
+                    pcm[sample * 6 + 4] = 0.5 * amplitude * (phase + lead).sin();
+                }
+                last = renderer
+                    .render(&metadata, &pcm, 6, 7, true)
+                    .expect("render");
+            }
+            let out = channel_of(layout, JocSpeaker::TopFrontRight);
+            power_of(&last, channels, out) / FRAME as f32
+        };
+        let full = amplitude * amplitude / 2.0;
+        let quarter = std::f32::consts::FRAC_PI_2;
+        // Configuration 3 with the surround copy a quarter cycle ahead:
+        // the full object.
+        let aligned = power(3, quarter);
+        assert!((aligned / full - 1.0).abs() < 0.02, "aligned {aligned}");
+        // The same downmix read as configuration 0 adds the two copies
+        // in quadrature: half the power.
+        let unaligned = power(0, quarter);
+        assert!(
+            (unaligned / full - 0.5).abs() < 0.02,
+            "unaligned {unaligned}"
+        );
+        // Configuration 0 with in-phase copies is the full object, and
+        // the direction of the rotation matters: a surround copy that
+        // lags instead cancels under configuration 3.
+        assert!((power(0, 0.0) / full - 1.0).abs() < 0.02);
+        assert!(power(3, -quarter) / full < 1.0e-3);
     }
 
     /// `render_stereo` is the stereo renderer's entry point only, and is

@@ -415,3 +415,57 @@ fn seven_one_downmix_with_metadata_in_the_dependent_substream() {
         ],
     );
 }
+
+/// `joc_dmx_config_idx` 3, "5.X with 90 degree phase shift": the
+/// surround pair of the downmix runs a quarter cycle ahead of the front
+/// channels. An object the downmix holds half in R and half in Rs comes
+/// back at its full level.
+#[test]
+fn a_phase_shifted_downmix_reconstructs_objects_coherently() {
+    const FRAMES_Q: usize = 24;
+    let mut pcm = vec![0.0_f32; FRAMES_Q * FRAME * 6];
+    for (time, sample) in pcm.as_chunks_mut::<6>().0.iter_mut().enumerate() {
+        let phase = TAU * 1000.0 * time as f32 / RATE as f32;
+        // Encoder input order L, C, R, Ls, Rs, LFE.
+        sample[2] = 0.5 * A * phase.sin();
+        sample[4] = 0.5 * A * phase.cos();
+    }
+    let containers = |config: u32| -> Vec<Vec<u8>> {
+        (0..FRAMES_Q)
+            .map(|frame| {
+                let oamd = payload(
+                    TestProgram::Dynamic { lfe: true },
+                    1,
+                    &[TestObject::at([0, 62, 15])],
+                    0,
+                );
+                let joc = joc_payload(
+                    config,
+                    frame as u32,
+                    &[Some(TestJocObject::broadband(&[0.0, 1.0, 0.0, 0.0, 1.0]))],
+                );
+                emdf_container(0, &oamd, &joc)
+            })
+            .collect()
+    };
+    let layout = JocLayout::Surround714;
+    let channels = usize::from(layout.channel_count());
+    let render = |config: u32| -> Vec<f32> {
+        let packets = encode(&pcm, 6, 640_000, containers(config));
+        let rendered = decode(&mut *layout_decoder(layout), &packets);
+        channel_power(&rendered, channels, 4..FRAMES_Q - 2)
+    };
+    assert_speaker_power(
+        "phase-shifted downmix",
+        layout,
+        &render(3),
+        &[(JocSpeaker::TopBackLeft, tone_power(A))],
+    );
+    // Read as an in-phase downmix the two copies add in quadrature.
+    assert_speaker_power(
+        "in-phase reading",
+        layout,
+        &render(0),
+        &[(JocSpeaker::TopBackLeft, tone_power(A) / 2.0)],
+    );
+}
