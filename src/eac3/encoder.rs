@@ -359,7 +359,21 @@ fn validate_frame_fit(enc: &mut Eac3Encoder) -> Result<()> {
             })
             .collect();
     }
+    // The dry run must not consume the caller's skip fields; it runs
+    // with the longest one.
+    let ancillary = enc.ancillary.clone();
+    if let Some(dry) = enc.ancillary.as_mut() {
+        let longest = dry
+            .skip_fields
+            .iter()
+            .max_by_key(|field| field.len())
+            .cloned()
+            .unwrap_or_default();
+        dry.skip_fields = std::iter::once(longest).collect();
+    }
     let r = enc.emit_syncframe();
+    enc.ancillary = ancillary;
+    enc.frame_skip_field = None;
     for d in enc.delay_line.iter_mut() {
         d.iter_mut().for_each(|x| *x = 0.0);
     }
@@ -1159,6 +1173,57 @@ pub fn make_encoder_with_metadata(
     Ok(Box::new(concrete))
 }
 
+/// Reserved-data payloads an E-AC-3 encoder carries for its caller:
+/// the `addbsi` field (§E.2.3.1.x / §5.4.2.29-31) and one skip field
+/// (`skipfld`, §5.4.3.48-50) per syncframe, written in block 0. With a
+/// dependent substream (7.1 input) both ride the dependent syncframe —
+/// the last substream of the access unit.
+///
+/// This is the carriage an EMDF container uses (TS 102 366 Annex H);
+/// the encoder treats the bytes as opaque.
+#[derive(Clone, Debug, Default)]
+#[doc(hidden)]
+pub struct Eac3Ancillary {
+    /// `addbsi` bytes; empty for none, at most 64.
+    pub addbsi: Vec<u8>,
+    /// Skip-field payload of each successive syncframe (at most 511
+    /// bytes each). Frames past the end of the list carry none.
+    pub skip_fields: std::collections::VecDeque<Vec<u8>>,
+}
+
+impl Eac3Ancillary {
+    /// Bits the `addbsi` bytes add to the carrying syncframe.
+    fn addbsi_bits(&self) -> u32 {
+        if self.addbsi.is_empty() {
+            0
+        } else {
+            6 + 8 * self.addbsi.len() as u32
+        }
+    }
+}
+
+/// [`make_encoder`] carrying caller-supplied reserved data (see
+/// [`Eac3Ancillary`]).
+#[doc(hidden)]
+pub fn make_encoder_with_ancillary(
+    params: &CodecParameters,
+    ancillary: Eac3Ancillary,
+) -> Result<Box<dyn Encoder>> {
+    if ancillary.addbsi.len() > 64 {
+        return Err(Error::invalid("eac3: addbsi carries at most 64 bytes"));
+    }
+    if ancillary.skip_fields.iter().any(|field| field.len() > 511) {
+        return Err(Error::invalid(
+            "eac3: a skip field carries at most 511 bytes",
+        ));
+    }
+    let mut concrete = build_concrete_encoder(params)?;
+    concrete.ancillary = Some(ancillary);
+    validate_num_blocks_tools(&concrete)?;
+    validate_frame_fit(&mut concrete)?;
+    Ok(Box::new(concrete))
+}
+
 /// Enhanced coupling needs at least two coupled fbw channels in the
 /// independent substream — mono has nothing to couple.
 fn validate_ecpl(_ecpl: &EcplParams, channels: u16) -> Result<()> {
@@ -1643,6 +1708,8 @@ fn build_concrete_encoder(params: &CodecParameters) -> Result<Eac3Encoder> {
         stdcpl: None,
         dither: true,
         meta: Eac3Metadata::default(),
+        ancillary: None,
+        frame_skip_field: None,
         num_blocks,
         frames_emitted: 0,
         tpnp: false,
@@ -1864,6 +1931,10 @@ struct Eac3Encoder {
     /// per-block dynrng, Table E1.2 mixing / informational blocks).
     /// Validated at construction.
     meta: Eac3Metadata,
+    /// Caller-supplied `addbsi` / skip-field payloads.
+    ancillary: Option<Eac3Ancillary>,
+    /// The skip field of the syncframe being emitted.
+    frame_skip_field: Option<Vec<u8>>,
     /// Audio blocks per syncframe (§E.2.3.1.5 `numblkscod`, Table
     /// E2.4): 1, 2, 3 (fractional frames — `numblkscod` 0/1/2) or 6
     /// (the default, `numblkscod = 0x3`). Fractional frames use the
@@ -1976,6 +2047,11 @@ impl Eac3Encoder {
             frame_pcm.push(drain);
         }
 
+        self.frame_skip_field = self
+            .ancillary
+            .as_mut()
+            .and_then(|ancillary| ancillary.skip_fields.pop_front())
+            .filter(|field| !field.is_empty());
         let mut payload = Vec::<u8>::with_capacity(self.layout_total_frame_bytes());
         // Snapshot the layout once so we don't borrow self while
         // calling emit_substream.
@@ -2430,9 +2506,28 @@ impl Eac3Encoder {
         };
         // Optional metadata words (compr / mixing / informational
         // blocks / per-block dynrng) on top of the fixed layout.
+        // Caller-supplied reserved data rides the last substream.
+        let last_substream = match &self.layout {
+            Layout::Indep(_) => sub_idx == 0,
+            Layout::Pair { .. } => sub_idx == 1,
+        };
+        let ancillary = self.ancillary.as_ref().filter(|_| last_substream);
+        let addbsi: Vec<u8> = ancillary.map_or(Vec::new(), |a| a.addbsi.clone());
+        let ancillary_bits = ancillary.map_or(0, Eac3Ancillary::addbsi_bits);
+        let skip_field: Option<Vec<u8>> = if last_substream {
+            self.frame_skip_field.take()
+        } else {
+            None
+        };
+        // skipl (9 bits) + the field of block 0.
+        let skip_bits = skip_field
+            .as_ref()
+            .map_or(0, |field| 9 + 8 * field.len() as u32);
         let meta_reserve_bits: u32 = self
             .meta
-            .reserve_bits(sub.acmod, sub.lfeon, sub.strmtyp == 0);
+            .reserve_bits(sub.acmod, sub.lfeon, sub.strmtyp == 0)
+            + ancillary_bits
+            + skip_bits;
         // §2.3.2.21-23 transient pre-noise data on top of the
         // baseline (which spends one transproce bit either way):
         // chintransproc per fbw channel + loc/len words per carrier.
@@ -3174,7 +3269,15 @@ impl Eac3Encoder {
             let convsync = u32::from(self.frames_emitted.is_multiple_of(group));
             bw.write_u32(convsync, 1);
         }
-        bw.write_u32(0, 1); // addbsie = 0
+        if addbsi.is_empty() {
+            bw.write_u32(0, 1); // addbsie = 0
+        } else {
+            bw.write_u32(1, 1); // addbsie
+            bw.write_u32(addbsi.len() as u32 - 1, 6); // addbsil
+            for &byte in &addbsi {
+                bw.write_u32(u32::from(byte), 8);
+            }
+        }
 
         // audfrm (§E.2.2.3 / §E.2.3.2). Table E1.3: expstre and ahte
         // are transmitted only on 6-block frames; fractional frames
@@ -3683,7 +3786,16 @@ impl Eac3Encoder {
                 bw.write_u32(0, 1); // deltbaie = 0
             }
 
-            bw.write_u32(0, 1); // skiple = 0
+            match skip_field.as_ref().filter(|_| blk == 0) {
+                Some(field) => {
+                    bw.write_u32(1, 1); // skiple
+                    bw.write_u32(field.len() as u32, 9); // skipl
+                    for &byte in field {
+                        bw.write_u32(u32::from(byte), 8);
+                    }
+                }
+                None => bw.write_u32(0, 1), // skiple = 0
+            }
 
             // -------- Mantissas --------
             // Order per AC-3 §5.4.3.49: fbw channels in ascending index,
