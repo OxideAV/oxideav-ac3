@@ -29,14 +29,38 @@ impl fmt::Display for JocReconstructionError {
     }
 }
 
-/// One E-AC-3 frame of interpolated reconstruction coefficients, stored in
-/// `[object][timeslot][channel][subband]` order.
+/// How the coefficients of one object move through a frame (clause
+/// 6.6.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Interpolation {
+    /// No side information: the matrix of the frame before.
+    Hold,
+    /// Linear, towards one data point at the frame's end or two at its
+    /// middle and end.
+    Smooth { points: usize },
+    /// A switch at each data point's time slot offset.
+    Steep { points: usize, offsets: [u8; 2] },
+}
+
+/// The coefficients of one object / channel pair over the 64 subbands:
+/// where the frame starts and the one or two data points.
+#[derive(Clone)]
+struct MatrixRow {
+    from: [f32; QMF_SUBBANDS],
+    first: [f32; QMF_SUBBANDS],
+    second: [f32; QMF_SUBBANDS],
+    /// Every coefficient of the frame is zero.
+    zero: bool,
+}
+
+/// One E-AC-3 frame of reconstruction coefficients. The clause 6.6.5
+/// interpolation is evaluated per time slot on request.
 pub(super) struct JocMatrixFrame {
     num_objects: usize,
     num_channels: usize,
-    values: Vec<f32>,
-    /// `[object][channel]`: every coefficient of the frame is zero.
-    zero: Vec<bool>,
+    /// `[object][channel]`.
+    rows: Vec<MatrixRow>,
+    interpolation: Vec<Interpolation>,
 }
 
 impl JocMatrixFrame {
@@ -56,45 +80,73 @@ impl JocMatrixFrame {
         channel: usize,
         subband: usize,
     ) -> f32 {
-        self.values[self.index(object, timeslot, channel, subband)]
+        let mut row = [0.0; QMF_SUBBANDS];
+        self.subbands(object, timeslot, channel, &mut row);
+        row[subband]
     }
 
     /// The coefficients of one object / timeslot / channel over the 64
-    /// subbands.
-    pub(super) fn subbands(&self, object: usize, timeslot: usize, channel: usize) -> &[f32] {
-        let start = self.index(object, timeslot, channel, 0);
-        &self.values[start..start + QMF_SUBBANDS]
+    /// subbands (pseudocode 6).
+    pub(super) fn subbands(
+        &self,
+        object: usize,
+        timeslot: usize,
+        channel: usize,
+        out: &mut [f32; QMF_SUBBANDS],
+    ) {
+        let row = &self.rows[object * self.num_channels + channel];
+        let blend = |from: &[f32; QMF_SUBBANDS],
+                     to: &[f32; QMF_SUBBANDS],
+                     ratio: f32,
+                     out: &mut [f32; QMF_SUBBANDS]| {
+            for ((value, &from), &to) in out.iter_mut().zip(from).zip(to) {
+                *value = (to - from).mul_add(ratio, from);
+            }
+        };
+        match self.interpolation[object] {
+            Interpolation::Hold => *out = row.from,
+            Interpolation::Smooth { points: 1 } => blend(
+                &row.from,
+                &row.first,
+                timeslot_ratio(timeslot + 1, QMF_TIMESLOTS_PER_EAC3_FRAME),
+                out,
+            ),
+            Interpolation::Smooth { .. } => {
+                let midpoint = QMF_TIMESLOTS_PER_EAC3_FRAME / 2;
+                if timeslot < midpoint {
+                    blend(
+                        &row.from,
+                        &row.first,
+                        timeslot_ratio(timeslot + 1, midpoint),
+                        out,
+                    );
+                } else {
+                    blend(
+                        &row.first,
+                        &row.second,
+                        timeslot_ratio(
+                            timeslot - midpoint + 1,
+                            QMF_TIMESLOTS_PER_EAC3_FRAME - midpoint,
+                        ),
+                        out,
+                    );
+                }
+            }
+            Interpolation::Steep { points, offsets } => {
+                *out = if timeslot < usize::from(offsets[0]) {
+                    row.from
+                } else if points == 1 || timeslot < usize::from(offsets[1]) {
+                    row.first
+                } else {
+                    row.second
+                };
+            }
+        }
     }
 
     /// Whether `channel` contributes nothing to `object` in this frame.
     pub(super) fn is_zero(&self, object: usize, channel: usize) -> bool {
-        self.zero[object * self.num_channels + channel]
-    }
-
-    fn index(&self, object: usize, timeslot: usize, channel: usize, subband: usize) -> usize {
-        (((object * QMF_TIMESLOTS_PER_EAC3_FRAME + timeslot) * self.num_channels + channel)
-            * QMF_SUBBANDS)
-            + subband
-    }
-}
-
-impl JocMatrixFrame {
-    fn mark_zero_rows(&mut self) {
-        let mut zero = vec![true; self.num_objects * self.num_channels];
-        for object in 0..self.num_objects {
-            for timeslot in 0..QMF_TIMESLOTS_PER_EAC3_FRAME {
-                for channel in 0..self.num_channels {
-                    let start = self.index(object, timeslot, channel, 0);
-                    if self.values[start..start + QMF_SUBBANDS]
-                        .iter()
-                        .any(|&value| value != 0.0)
-                    {
-                        zero[object * self.num_channels + channel] = false;
-                    }
-                }
-            }
-        }
-        self.zero = zero;
+        self.rows[object * self.num_channels + channel].zero
     }
 }
 
@@ -136,6 +188,32 @@ impl JocMatrixDecoder {
         if metadata.object_updates.len() != num_objects {
             return Err(JocReconstructionError::Invalid("JOC object-update count"));
         }
+        // Validate everything before any state moves.
+        for update in &metadata.object_updates {
+            let JocObjectUpdate::Parameters {
+                num_bands,
+                slope,
+                offsets,
+                coefficients,
+            } = update
+            else {
+                continue;
+            };
+            let values_per_point = num_channels * *num_bands;
+            if band_map(*num_bands).is_none()
+                || values_per_point == 0
+                || coefficients.len() % values_per_point != 0
+            {
+                return Err(JocReconstructionError::Invalid(
+                    "JOC data-point coefficient count",
+                ));
+            }
+            let num_data_points = coefficients.len() / values_per_point;
+            if !matches!(num_data_points, 1 | 2) {
+                return Err(JocReconstructionError::Invalid("JOC data-point count"));
+            }
+            validate_offsets(*slope, offsets, num_data_points)?;
+        }
 
         let expected_sequence = self
             .last_sequence
@@ -152,83 +230,55 @@ impl JocMatrixDecoder {
         self.last_sequence = Some(metadata.sequence_count);
         self.previous_shape = Some(shape);
 
-        let coefficient_count = num_objects
-            .checked_mul(QMF_TIMESLOTS_PER_EAC3_FRAME)
-            .and_then(|count| count.checked_mul(num_channels))
-            .and_then(|count| count.checked_mul(QMF_SUBBANDS))
-            .ok_or(JocReconstructionError::Limit(
-                "JOC interpolated coefficient count",
-            ))?;
-        let mut frame = JocMatrixFrame {
-            num_objects,
-            num_channels,
-            values: vec![0.0; coefficient_count],
-            zero: Vec::new(),
-        };
-
+        let mut frame = self.hold_frame(num_objects, num_channels);
         for (object, update) in metadata.object_updates.iter().enumerate() {
-            match update {
-                JocObjectUpdate::Reuse => {
-                    for timeslot in 0..QMF_TIMESLOTS_PER_EAC3_FRAME {
-                        for channel in 0..num_channels {
-                            for subband in 0..QMF_SUBBANDS {
-                                let value =
-                                    self.previous[Self::previous_index(object, channel, subband)];
-                                let index = frame.index(object, timeslot, channel, subband);
-                                frame.values[index] = value;
-                            }
-                        }
-                    }
+            let JocObjectUpdate::Parameters {
+                num_bands,
+                slope,
+                offsets,
+                coefficients,
+            } = update
+            else {
+                continue;
+            };
+            let Some(bands) = band_map(*num_bands) else {
+                continue;
+            };
+            let values_per_point = num_channels * *num_bands;
+            let points = coefficients.len() / values_per_point;
+            frame.interpolation[object] = if *slope {
+                Interpolation::Steep {
+                    points,
+                    offsets: [offsets[0], offsets.get(1).copied().unwrap_or(0)],
                 }
-                JocObjectUpdate::Parameters {
-                    num_bands,
-                    slope,
-                    offsets,
-                    coefficients,
-                } => {
-                    let values_per_point = num_channels.checked_mul(*num_bands).ok_or(
-                        JocReconstructionError::Limit("JOC data-point coefficient count"),
-                    )?;
-                    if values_per_point == 0 || coefficients.len() % values_per_point != 0 {
-                        return Err(JocReconstructionError::Invalid(
-                            "JOC data-point coefficient count",
-                        ));
-                    }
-                    let num_data_points = coefficients.len() / values_per_point;
-                    if !matches!(num_data_points, 1 | 2) {
-                        return Err(JocReconstructionError::Invalid("JOC data-point count"));
-                    }
-                    validate_offsets(*slope, offsets, num_data_points)?;
-
-                    for channel in 0..num_channels {
-                        for subband in 0..QMF_SUBBANDS {
-                            let parameter_band = parameter_band_for_subband(*num_bands, subband)
-                                .ok_or(JocReconstructionError::Invalid(
-                                    "JOC parameter-band mapping",
-                                ))?;
-                            let previous_index = Self::previous_index(object, channel, subband);
-                            let previous = self.previous[previous_index];
-                            let first = coefficients[channel * *num_bands + parameter_band];
-                            let second = (num_data_points == 2).then(|| {
-                                coefficients
-                                    [values_per_point + channel * *num_bands + parameter_band]
-                            });
-
-                            for timeslot in 0..QMF_TIMESLOTS_PER_EAC3_FRAME {
-                                let value = interpolate_value(
-                                    previous, first, second, *slope, offsets, timeslot,
-                                );
-                                let index = frame.index(object, timeslot, channel, subband);
-                                frame.values[index] = value;
-                            }
-                            self.previous[previous_index] = second.unwrap_or(first);
-                        }
-                    }
+            } else {
+                Interpolation::Smooth { points }
+            };
+            for channel in 0..num_channels {
+                let row = &mut frame.rows[object * num_channels + channel];
+                let first = &coefficients[channel * *num_bands..][..*num_bands];
+                for (value, &band) in row.first.iter_mut().zip(bands) {
+                    *value = first[usize::from(band)];
                 }
+                if points == 2 {
+                    let second =
+                        &coefficients[values_per_point + channel * *num_bands..][..*num_bands];
+                    for (value, &band) in row.second.iter_mut().zip(bands) {
+                        *value = second[usize::from(band)];
+                    }
+                } else {
+                    row.second = row.first;
+                }
+                row.zero = row
+                    .from
+                    .iter()
+                    .chain(&row.first)
+                    .chain(&row.second)
+                    .all(|&value| value == 0.0);
+                let previous = Self::previous_index(object, channel, 0);
+                self.previous[previous..previous + QMF_SUBBANDS].copy_from_slice(&row.second);
             }
         }
-
-        frame.mark_zero_rows();
         Ok(frame)
     }
 
@@ -241,27 +291,31 @@ impl JocMatrixDecoder {
             .last_sequence
             .map(|sequence| if sequence == 1023 { 1 } else { sequence + 1 });
         let (num_objects, num_channels) = self.previous_shape.unwrap_or((0, 5));
-        let mut frame = JocMatrixFrame {
-            num_objects,
-            num_channels,
-            values: vec![
-                0.0;
-                num_objects * QMF_TIMESLOTS_PER_EAC3_FRAME * num_channels * QMF_SUBBANDS
-            ],
-            zero: Vec::new(),
-        };
+        self.hold_frame(num_objects, num_channels)
+    }
+
+    /// A frame in which every object keeps the matrix it ended on.
+    fn hold_frame(&self, num_objects: usize, num_channels: usize) -> JocMatrixFrame {
+        let mut rows = Vec::with_capacity(num_objects * num_channels);
         for object in 0..num_objects {
             for channel in 0..num_channels {
                 let previous = Self::previous_index(object, channel, 0);
-                let row = &self.previous[previous..previous + QMF_SUBBANDS];
-                for timeslot in 0..QMF_TIMESLOTS_PER_EAC3_FRAME {
-                    let start = frame.index(object, timeslot, channel, 0);
-                    frame.values[start..start + QMF_SUBBANDS].copy_from_slice(row);
-                }
+                let mut from = [0.0; QMF_SUBBANDS];
+                from.copy_from_slice(&self.previous[previous..previous + QMF_SUBBANDS]);
+                rows.push(MatrixRow {
+                    from,
+                    first: from,
+                    second: from,
+                    zero: from.iter().all(|&value| value == 0.0),
+                });
             }
         }
-        frame.mark_zero_rows();
-        frame
+        JocMatrixFrame {
+            num_objects,
+            num_channels,
+            rows,
+            interpolation: vec![Interpolation::Hold; num_objects],
+        }
     }
 
     fn previous_index(object: usize, channel: usize, subband: usize) -> usize {
@@ -295,50 +349,31 @@ fn validate_offsets(
     Ok(())
 }
 
-fn interpolate_value(
-    previous: f32,
-    first: f32,
-    second: Option<f32>,
-    slope: bool,
-    offsets: &[u8],
-    timeslot: usize,
-) -> f32 {
-    if slope {
-        if timeslot < usize::from(offsets[0]) {
-            return previous;
-        }
-        return match second {
-            None => first,
-            Some(_) if timeslot < usize::from(offsets[1]) => first,
-            Some(second) => second,
-        };
-    }
-
-    match second {
-        None => {
-            let ratio = timeslot_ratio(timeslot + 1, QMF_TIMESLOTS_PER_EAC3_FRAME);
-            (first - previous).mul_add(ratio, previous)
-        }
-        Some(second) => {
-            let midpoint = QMF_TIMESLOTS_PER_EAC3_FRAME / 2;
-            if timeslot < midpoint {
-                let ratio = timeslot_ratio(timeslot + 1, midpoint);
-                (first - previous).mul_add(ratio, previous)
-            } else {
-                let ratio = timeslot_ratio(
-                    timeslot - midpoint + 1,
-                    QMF_TIMESLOTS_PER_EAC3_FRAME - midpoint,
-                );
-                (second - first).mul_add(ratio, first)
-            }
-        }
-    }
-}
-
 fn timeslot_ratio(numerator: usize, denominator: usize) -> f32 {
     let numerator = u8::try_from(numerator).expect("JOC frame has only 24 QMF timeslots");
     let denominator = u8::try_from(denominator).expect("JOC frame has only 24 QMF timeslots");
     f32::from(numerator) / f32::from(denominator)
+}
+
+/// Table 54 for one `joc_num_bands`: the parameter band of every
+/// subband.
+fn band_map(num_bands: usize) -> Option<&'static [u8; QMF_SUBBANDS]> {
+    static MAPS: std::sync::OnceLock<Vec<(usize, [u8; QMF_SUBBANDS])>> = std::sync::OnceLock::new();
+    MAPS.get_or_init(|| {
+        [1, 3, 5, 7, 9, 12, 15, 23]
+            .into_iter()
+            .map(|bands| {
+                let mut map = [0_u8; QMF_SUBBANDS];
+                for (subband, band) in map.iter_mut().enumerate() {
+                    *band = parameter_band_for_subband(bands, subband).unwrap_or(0) as u8;
+                }
+                (bands, map)
+            })
+            .collect()
+    })
+    .iter()
+    .find(|(bands, _)| *bands == num_bands)
+    .map(|(_, map)| map)
 }
 
 fn parameter_band_for_subband(num_bands: usize, subband: usize) -> Option<usize> {

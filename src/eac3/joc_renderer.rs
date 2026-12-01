@@ -33,9 +33,9 @@ use super::{
 const SAMPLES_PER_JOC_FRAME: usize = QMF_SUBBANDS * QMF_TIMESLOTS_PER_EAC3_FRAME;
 const MAX_JOC_OBJECTS: usize = 16;
 const LFE_STEREO_GAIN: f32 = 0.5;
-/// Spacing of the panning-gain grid of the multichannel layouts; OAMD
-/// update blocks start on multiples of 32 samples (clause 5.6.2.5).
-const GAIN_GRID: usize = 32;
+/// Spacing of the panning-gain grid: one filter-bank time slot. The
+/// gains run linearly between its knots.
+const GAIN_GRID: usize = QMF_SUBBANDS;
 const GAIN_KNOTS: usize = SAMPLES_PER_JOC_FRAME / GAIN_GRID + 1;
 /// First surround channel of the JOC downmix order `L, R, C, Ls, Rs`.
 const FIRST_SURROUND: usize = 3;
@@ -186,6 +186,8 @@ pub struct JocRenderer {
     last_oamd_error: Option<OamdParseError>,
     knots: Vec<[f32; MAX_LAYOUT_CHANNELS]>,
     inputs: Vec<[Complex32; QMF_SUBBANDS]>,
+    /// `[channel][sample]` mix scratch.
+    planar: Vec<f32>,
     /// The downmix is one "with 90 degree phase shift" (Table 47,
     /// `joc_dmx_config_idx` 3 and 4): see [`Self::synthesize`].
     surround_quadrature: bool,
@@ -222,6 +224,7 @@ impl JocRenderer {
             last_oamd_error: None,
             knots: Vec::new(),
             inputs: Vec::new(),
+            planar: Vec::new(),
             surround_quadrature: false,
         }
     }
@@ -596,14 +599,15 @@ impl JocRenderer {
                 // independent accumulators.
                 let mut reconstructed = [Complex32::default(); QMF_SUBBANDS];
                 let mut silent = true;
+                let mut coefficients = [0.0_f32; QMF_SUBBANDS];
                 for (channel, input) in inputs.iter().enumerate() {
-                    let coefficients = matrices.subbands(object, timeslot, channel);
                     if matrices.is_zero(object, channel) {
                         continue;
                     }
                     silent = false;
+                    matrices.subbands(object, timeslot, channel, &mut coefficients);
                     for ((value, sample), &coefficient) in
-                        reconstructed.iter_mut().zip(input).zip(coefficients)
+                        reconstructed.iter_mut().zip(input).zip(&coefficients)
                     {
                         value.re = sample.re.mul_add(coefficient, value.re);
                         value.im = sample.im.mul_add(coefficient, value.im);
@@ -619,7 +623,7 @@ impl JocRenderer {
         }
         self.inputs = inputs;
 
-        // Panning gains on a 32-sample grid of the output timeline,
+        // Panning gains on the 64-sample grid of the output timeline,
         // which runs `QMF_RECONSTRUCTION_DELAY` samples behind the
         // metadata clock.
         let channels = self.panner.channels();
@@ -647,7 +651,10 @@ impl JocRenderer {
         self.boundary_valid = true;
 
         let stereo = self.layout() == JocLayout::Stereo;
-        let mut output = vec![0.0_f32; SAMPLES_PER_JOC_FRAME * channels];
+        // The objects are summed per speaker, then interleaved.
+        let mut planar = std::mem::take(&mut self.planar);
+        planar.clear();
+        planar.resize(channels * SAMPLES_PER_JOC_FRAME, 0.0_f32);
         let (kinds, _) = self.program.as_ref().expect("rendering implies a program");
         let mut joc_object = 0;
         for (object, kind) in kinds.iter().enumerate() {
@@ -658,8 +665,20 @@ impl JocRenderer {
             let essence =
                 &object_pcm[joc_object * SAMPLES_PER_JOC_FRAME..][..SAMPLES_PER_JOC_FRAME];
             joc_object += 1;
-            mix_object(essence, knots, channels, &mut output);
+            mix_object(essence, knots, &mut planar);
         }
+        let mut output = vec![0.0_f32; SAMPLES_PER_JOC_FRAME * channels];
+        for (channel, samples) in planar
+            .as_chunks::<SAMPLES_PER_JOC_FRAME>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            for (out, &value) in output[channel..].iter_mut().step_by(channels).zip(samples) {
+                *out = value;
+            }
+        }
+        self.planar = planar;
 
         if lfeon {
             // E-AC-3 keeps the LFE after the full-bandwidth channels of
@@ -796,35 +815,39 @@ impl JocRenderer {
     }
 }
 
-/// Add one object essence to the interleaved output with gains that run
-/// linearly between the knots of the 32-sample grid.
-fn mix_object(
-    essence: &[f32],
-    knots: &[[f32; MAX_LAYOUT_CHANNELS]],
-    channels: usize,
-    output: &mut [f32],
-) {
-    for (segment, (samples, mixed)) in essence
-        .as_chunks::<GAIN_GRID>()
+/// Add one object essence to the planar (`[channel][sample]`) output
+/// with gains that run linearly between the knots of the gain grid.
+fn mix_object(essence: &[f32], knots: &[[f32; MAX_LAYOUT_CHANNELS]], planar: &mut [f32]) {
+    // The gain ramp of a segment as a fraction of its length.
+    const RAMP: [f32; GAIN_GRID] = {
+        let mut ramp = [0.0; GAIN_GRID];
+        let mut index = 0;
+        while index < GAIN_GRID {
+            ramp[index] = index as f32 / GAIN_GRID as f32;
+            index += 1;
+        }
+        ramp
+    };
+    for (channel, mixed) in planar
+        .as_chunks_mut::<SAMPLES_PER_JOC_FRAME>()
         .0
-        .iter()
-        .zip(output.chunks_exact_mut(GAIN_GRID * channels))
+        .iter_mut()
         .enumerate()
     {
-        let (from, to) = (&knots[segment], &knots[segment + 1]);
-        for channel in 0..channels {
-            let (start, end) = (from[channel], to[channel]);
+        for (segment, (samples, out)) in essence
+            .as_chunks::<GAIN_GRID>()
+            .0
+            .iter()
+            .zip(mixed.as_chunks_mut::<GAIN_GRID>().0)
+            .enumerate()
+        {
+            let (start, end) = (knots[segment][channel], knots[segment + 1][channel]);
             if start == 0.0 && end == 0.0 {
                 continue;
             }
-            let step = (end - start) / GAIN_GRID as f32;
-            let mut gain = start;
-            for (&value, out) in samples
-                .iter()
-                .zip(mixed[channel..].iter_mut().step_by(channels))
-            {
-                *out = value.mul_add(gain, *out);
-                gain += step;
+            let slope = end - start;
+            for ((out, &value), &fraction) in out.iter_mut().zip(samples).zip(&RAMP) {
+                *out += value * slope.mul_add(fraction, start);
             }
         }
     }
