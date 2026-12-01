@@ -187,6 +187,10 @@ pub struct ObjectSnapshot {
     pub channel_lock: bool,
     pub zone_constraints: u8,
     pub elevation_enabled: bool,
+    /// `distance_factor` of an object outside the room.
+    pub distance: Option<f32>,
+    pub divergence: f32,
+    pub screen_reference: bool,
 }
 
 impl OamdFrame {
@@ -201,6 +205,20 @@ impl OamdFrame {
     pub fn update_timing(&self, update: usize) -> (u16, u16) {
         let timing = self.updates[update].timing;
         (timing.start_sample, timing.ramp_duration)
+    }
+
+    /// Bits the object element's parse left unread (its zero padding:
+    /// 0..=7 on a well-formed payload).
+    #[doc(hidden)]
+    pub fn object_element_residue(&self) -> usize {
+        self.object_element_residue
+    }
+
+    /// `(warp_mode, global_trim_mode)` of the trim element, when the
+    /// payload has one.
+    #[doc(hidden)]
+    pub fn trim(&self) -> Option<(u8, u8)> {
+        self.warp_mode.zip(self.global_trim_mode)
     }
 
     /// The objects as update block `update` leaves them.
@@ -226,6 +244,9 @@ impl OamdFrame {
                 channel_lock: state.channel_lock,
                 zone_constraints: state.zone_constraints,
                 elevation_enabled: state.elevation_enabled,
+                distance: state.distance,
+                divergence: state.divergence,
+                screen_reference: state.screen_reference,
             })
             .collect()
     }
