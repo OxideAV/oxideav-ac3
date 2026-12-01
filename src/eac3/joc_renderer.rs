@@ -376,7 +376,16 @@ impl JocRenderer {
             if frame.joc_object_indices().count() != num_objects {
                 return Err(JocRenderError::Invalid("OAMD/JOC object mapping"));
             }
-        } else if !self.is_engaged() || self.shape != Some((num_channels, num_objects)) {
+        } else if !self.is_engaged()
+            || self.shape != Some((num_channels, num_objects))
+            || self.program.as_ref().is_none_or(|(kinds, _)| {
+                kinds
+                    .iter()
+                    .filter(|kind| !matches!(kind, OamdObjectKind::Lfe))
+                    .count()
+                    != num_objects
+            })
+        {
             // No earlier properties to hold the objects at.
             return Err(JocRenderError::Oamd(
                 self.last_oamd_error
@@ -385,10 +394,22 @@ impl JocRenderer {
         }
 
         self.ensure_shape((num_channels, num_objects));
-        let matrices = self.matrices.interpolate(metadata)?;
-        if matrices.num_channels() != num_channels || matrices.num_objects() != num_objects {
-            return Err(JocRenderError::Invalid("JOC matrix shape"));
-        }
+        let matrices = match self.matrices.interpolate(metadata) {
+            Ok(matrices)
+                if matrices.num_channels() == num_channels
+                    && matrices.num_objects() == num_objects =>
+            {
+                matrices
+            }
+            other => {
+                // Nothing of this frame is usable: start over rather
+                // than keep half-updated state.
+                self.reset();
+                return Err(other
+                    .err()
+                    .map_or(JocRenderError::Invalid("JOC matrix shape"), Into::into));
+            }
+        };
         if let Some(frame) = oamd {
             self.schedule(&frame);
             self.last_oamd = Some(frame);
@@ -421,6 +442,9 @@ impl JocRenderer {
             return Err(JocRenderError::Invalid("JOC PCM frame length"));
         }
         let matrices = self.matrices.hold();
+        if Some((matrices.num_channels(), matrices.num_objects())) != self.shape {
+            return Err(JocRenderError::Invalid("no JOC state to hold"));
+        }
         Ok(self.synthesize(&matrices, pcm, source_channels, &sources, lfeon))
     }
 
@@ -662,8 +686,13 @@ impl JocRenderer {
             if matches!(kind, OamdObjectKind::Lfe) {
                 continue;
             }
-            let essence =
-                &object_pcm[joc_object * SAMPLES_PER_JOC_FRAME..][..SAMPLES_PER_JOC_FRAME];
+            // One essence per non-LFE object (checked when the metadata
+            // came in; a mismatch here plays nothing).
+            let Some(essence) = object_pcm
+                .get(joc_object * SAMPLES_PER_JOC_FRAME..(joc_object + 1) * SAMPLES_PER_JOC_FRAME)
+            else {
+                break;
+            };
             joc_object += 1;
             mix_object(essence, knots, &mut planar);
         }
@@ -1635,6 +1664,64 @@ mod tests {
         // lags instead cancels under configuration 3.
         assert!((power(0, 0.0) / full - 1.0).abs() < 0.02);
         assert!(power(3, -quarter) / full < 1.0e-3);
+    }
+
+    /// One renderer fed frames whose object counts, OAMD programs and
+    /// validity change from call to call, errors ignored (as a caller
+    /// that never resets would): no panic, and whatever renders has the
+    /// layout's shape.
+    #[test]
+    fn inconsistent_frame_sequences_never_break_the_renderer() {
+        let pcm = program_frame(0, &[]);
+        let mut state = 0x2545_f491_u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize
+        };
+        for layout in [JocLayout::Stereo, JocLayout::Surround714] {
+            let channels = usize::from(layout.channel_count());
+            let mut renderer = JocRenderer::with_layout(layout);
+            let mut rendered = 0;
+            for round in 0..600 {
+                let joc_objects = 1 + next() % 4;
+                // The OAMD program may describe another object count.
+                let oamd_objects = if next() % 3 == 0 {
+                    1 + next() % 4
+                } else {
+                    joc_objects
+                };
+                let objects = vec![TestObject::at([20, 40, 3]); oamd_objects];
+                let mut oamd = payload(
+                    TestProgram::Dynamic {
+                        lfe: next() % 2 == 0,
+                    },
+                    usize::from(next() % 2 == 0),
+                    &objects,
+                    (next() % 3) as u32,
+                );
+                if next() % 4 == 0 {
+                    oamd = vec![0xff; 1 + next() % 5];
+                }
+                let routing: Vec<usize> = (0..joc_objects).collect();
+                let mut metadata = routed_metadata((round % 7) as u16, &oamd, &routing);
+                if next() % 9 == 0 {
+                    // A JOC frame the matrix decoder rejects.
+                    metadata.num_objects = (joc_objects + 1) as u8;
+                }
+                let result = match next() % 5 {
+                    0 => renderer.render_held(&pcm, 6, 7, true, &[]),
+                    _ => renderer.render(&metadata, &pcm, 6, 7, true),
+                };
+                if let Ok(samples) = result {
+                    assert_eq!(samples.len(), FRAME * channels);
+                    assert!(samples.iter().all(|sample| sample.is_finite()));
+                    rendered += 1;
+                }
+            }
+            assert!(rendered > 100, "{layout}: only {rendered} frames rendered");
+        }
     }
 
     /// `render_stereo` is the stereo renderer's entry point only, and is
