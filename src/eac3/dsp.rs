@@ -19,13 +19,13 @@
 //! previously drifted the bit cursor on SPX frames. The §E.3.6
 //! high-frequency regeneration itself (coefficient translation, noise
 //! blending, banded RMS scaling, coordinate scaling) runs in
-//! [`crate::audblk::dsp_block`] via `apply_spectral_extension`.
+//! `crate::audblk::dsp_block` via `apply_spectral_extension`.
 //!
 //! ## Adaptive Hybrid Transform (AHT) — multichannel fbw (round 110)
 //!
 //! Multichannel full-bandwidth AHT decode. The audblk loop keeps a
 //! per-channel AHT-coefficient cache (`aht_coeffs[ch][blk][bin]`)
-//! populated by [`unpack_mixed_mantissas`] on the FIRST AHT-active block
+//! populated by `unpack_mixed_mantissas` on the FIRST AHT-active block
 //! per channel; subsequent blocks load coefficients from the cache and
 //! emit zero mantissa bits for that channel. The audfrm parser is split
 //! into phase A ([`super::audfrm::parse_with`]) + phase B
@@ -33,11 +33,11 @@
 //! helper variables `nchregs[ch]` / `ncplregs` / `nlferegs`. Round 6
 //! shipped mono-only by hardcoding `nchregs[0] = 1`; round 110 computes
 //! all three regs directly from the already-parsed per-block exponent
-//! strategies ([`compute_aht_regs`]) — no real audblk pre-walk needed —
+//! strategies (`compute_aht_regs`) — no real audblk pre-walk needed —
 //! so every fbw channel with `nchregs[ch] == 1` takes the AHT path.
 //! The non-AHT (standard scalar) channels in a mixed frame now share
 //! the bap-1/2/4 grouping buffers across channels in frequency-then-
-//! channel order via the canonical [`crate::audblk::fetch_mantissa`],
+//! channel order via the canonical `crate::audblk::fetch_mantissa`,
 //! matching base AC-3 §7.3.5 (round 6's per-channel grouping was correct
 //! only for the mono case). LFE-AHT (`lfeahtinu`) synthesis decodes as of
 //! round 113 (and the previously-skipped standard LFE mantissa read in
@@ -85,13 +85,13 @@
 //!   `chbwcod[ch]` only for un-coupled channels, `cplleake` +
 //!   `cplfleak`/`cplsleak`, `cpldeltbae` (delta-BA for the cpl
 //!   channel) — all wired through to the existing [`Ac3State`] slots
-//!   so [`audblk::dsp_block`] runs the §7.4 decouple step unchanged.
+//!   so `audblk::dsp_block` runs the §7.4 decouple step unchanged.
 //!
 //! `ecplinu == 1` (enhanced coupling, §E.3.5.5) decodes through a
 //! deferred two-pass path: the per-block loop parses the strategy +
 //! coordinates and decodes the enhanced-coupling channel into the
 //! `MAX_FBW` slot (pinning the coupling region at the ecpl bins), then
-//! [`run_deferred_ecpl_dsp`] reconstructs the §E.3.5.5.1 carrier from
+//! `run_deferred_ecpl_dsp` reconstructs the §E.3.5.5.1 carrier from
 //! prev/curr/next blocks and emits each coupled channel's coefficients
 //! via [`super::ecpl::synthesize_block`] before the §7.4 decouple is
 //! skipped. None of the validator-encoded corpus fixtures exercise the

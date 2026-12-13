@@ -55,7 +55,7 @@
 //! Then the standard `coeff = mantissa · 2^(-exp)` reconstruction
 //! converts each per-block C(k, m) into the regular fbw transform
 //! coefficient slot, ready for IMDCT + overlap-add via the existing
-//! [`crate::audblk::dsp_block`] path.
+//! `crate::audblk::dsp_block` path.
 //!
 //! ## Round-6 scope (this commit)
 //!
@@ -113,7 +113,7 @@ pub const HEBAP_MANT_BITS: [u8; 20] = [
 pub const VQ_BITS: [u8; 8] = [0, 2, 3, 4, 5, 7, 8, 9];
 
 /// Decode a `hebap` value from `(psd, mask)` using the §3.4.3.1
-/// pseudo-code. Mirrors [`crate::audblk::run_bit_allocation`]'s tail
+/// pseudo-code. Mirrors `crate::audblk::run_bit_allocation`'s tail
 /// step but emits `hebap` (via [`HEBAPTAB`]) instead of the 5-bit
 /// `bap`.
 #[inline]

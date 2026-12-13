@@ -91,7 +91,7 @@ impl SyncInfo {
 /// Per §5.4.1.3: "If the reserved code is indicated, the decoder
 /// should not attempt to decode audio and should mute." [`parse`]
 /// enforces that rule at frame boundary by returning
-/// [`oxideav_core::Error::Invalid`] for the `'11'` codepoint, so a
+/// `oxideav_core::Error::Invalid` for the `'11'` codepoint, so a
 /// [`SyncInfo`] obtained from [`parse`] never reports
 /// [`Self::Reserved`]; the variant is preserved so a chain consumer
 /// constructing a [`SyncInfo`] from container-stored metadata (where
@@ -218,7 +218,7 @@ impl SampleRateCode {
 /// ([`Self::words`]) without re-walking Table 5.18.
 ///
 /// [`parse`] rejects an out-of-range `frmsizecod` at frame boundary by
-/// returning [`oxideav_core::Error::Invalid`], so a [`SyncInfo`]
+/// returning `oxideav_core::Error::Invalid`, so a [`SyncInfo`]
 /// obtained from [`parse`] never reports [`Self::Reserved`]; the
 /// variant is preserved so a chain consumer constructing a [`SyncInfo`]
 /// from container-stored metadata (where the upstream demuxer may not

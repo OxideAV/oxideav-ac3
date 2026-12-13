@@ -1133,7 +1133,7 @@ impl AdConverterType {
 ///
 /// Surfaced on [`Bsi::dmixmod_preference`] when `bsid == 6` and the
 /// `xbsi1e` block is present; mirrored on
-/// [`crate::eac3::Bsi::dmixmod_preference`] when the Annex E
+/// [`crate::eac3::bsi::Bsi::dmixmod_preference`] when the Annex E
 /// `mixmdate == 1` mixing-metadata block is present and `acmod > 2`.
 /// `None` outside those gates — base AC-3 streams with the §5.3.2
 /// timecode syntax (`bsid != 6`) cannot carry this hint, and the
@@ -1815,8 +1815,8 @@ impl ExtraBsi2 {
 
 /// Annex D §2.3.1.3-6 alternate-syntax mix-level codewords. Each is a
 /// 3-bit value; Tables D2.3 / D2.4 / D2.5 / D2.6 map them to linear
-/// gains via [`annex_d_lt_rt_clev`] / [`annex_d_lt_rt_slev`] /
-/// [`annex_d_lo_ro_clev`] / [`annex_d_lo_ro_slev`].
+/// gains via `annex_d_lt_rt_clev` / `annex_d_lt_rt_slev` /
+/// `annex_d_lo_ro_clev` / `annex_d_lo_ro_slev`.
 ///
 /// These supersede the body-spec 2-bit `cmixlev` / `surmixlev` defaults
 /// for the LtRt / LoRo downmix targets specifically — the body fields

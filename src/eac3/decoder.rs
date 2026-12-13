@@ -276,7 +276,7 @@ impl Eac3DecoderState {
     /// channels have been combined in per §E.3.8.2 — replacing the
     /// matching indep slot when the location is shared, or extending
     /// the buffer when it is new (see
-    /// [`crate::eac3::decoder::splice_dep_into_indep`]).
+    /// `crate::eac3::decoder::splice_dep_into_indep`).
     ///
     /// `process_eac3_frame` consumes this directly when running the
     /// §7.8 downmix matrix so it can apply per-channel coefficients
@@ -422,7 +422,7 @@ pub struct DecodedFrame {
     /// Surfaced so callers that need to reorder bitstream-order
     /// multichannel layouts into WAV-mask order can pick the right
     /// permutation via [`crate::wave_order`]. For dep-substream-extended
-    /// programs (e.g. 7.1 emitted as indep 5.1 + dep [Lb,Rb]) this
+    /// programs (e.g. 7.1 emitted as indep 5.1 + dep \[Lb,Rb\]) this
     /// reflects the **indep** acmod only — any dep channels at *new*
     /// locations are appended at the end of the PCM buffer per the
     /// §E.3.8.2 rule in `splice_dep_into_indep` and are not covered by

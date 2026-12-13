@@ -153,7 +153,7 @@ fn mdct_256_half(input: &[f32; 256], second: bool, output: &mut [f32; 128]) {
 /// Forward short-block MDCT pair (§8.2.3.2 + §7.9.4.2).
 ///
 /// The 512-sample windowed input is split into two 256-sample halves;
-/// each half is run through [`mdct_256_half`] to produce 128
+/// each half is run through `mdct_256_half` to produce 128
 /// coefficients, then the two coefficient sets are **interleaved** per
 /// §7.9.4.2 step 1: `X[2k] = X1[k]`, `X[2k+1] = X2[k]`. This is the
 /// exact layout `imdct_256_pair_fft` reads on the decoder side.

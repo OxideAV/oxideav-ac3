@@ -152,7 +152,7 @@ pub const BNDSZ: [u32; 50] = [
     3, 3, 3, 6, 6, 6, 6, 6, 6, 12, 12, 12, 12, 24, 24, 24, 24, 24,
 ];
 
-/// Table 7.13 — Bin Number to Band Number Table. masktab[bin] = band.
+/// Table 7.13 — Bin Number to Band Number Table. `masktab[bin]` = band.
 /// Indexed as `(10 * A) + B` with A=0..25, B=0..9. We unroll the full
 /// 256-entry mapping for easy bin→band lookup.
 pub const MASKTAB: [u8; 256] = {
@@ -266,7 +266,7 @@ pub const LATAB: [u16; 260] = [
 ];
 
 /// Table 7.15 — Hearing Threshold Table, `hth[fscod][band]`, 50 bands × 3 fscods.
-/// Row i column c gives hth[c=fscod][i=band].
+/// Row i column c gives `hth[c=fscod][i=band]`.
 pub const HTH: [[u16; 50]; 3] = [
     // fscod = 0 (48 kHz)
     [
@@ -358,10 +358,10 @@ pub const MANT_LEVEL_15: [f32; 15] = [
     14.0 / 15.0,
 ];
 
-/// Table 7.33 — Transform Window Sequence w[n], 256 entries, symmetric.
+/// Table 7.33 — Transform Window Sequence `w[n]`, 256 entries, symmetric.
 /// The table lists only the first 256 samples; the full 512-sample
-/// window is symmetric with w[511-n] = w[n] for an MDCT window. AC-3's
-/// KBD window meets the TDAC constraint that w[n]^2 + w[n+256]^2 = 1.
+/// window is symmetric with `w[511-n]` = `w[n]` for an MDCT window. AC-3's
+/// KBD window meets the TDAC constraint that `w[n]`^2 + `w[n+256]`^2 = 1.
 /// Values given to 5 decimals — accurate enough for 16-bit PCM output.
 // reason: one KBD sample (0.78530) coincidentally matches FRAC_PI_4 to five
 // decimals but is a tabulated window coefficient, not π/4.

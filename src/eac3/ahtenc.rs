@@ -23,7 +23,7 @@
 //!   (including the mode-3 composite 5-bit gain triplets).
 //!
 //! Every quantiser decision is made against the decoder's own
-//! dequantisation map ([`super::aht::gaq_remap`], the literal Table
+//! dequantisation map (`super::aht::gaq_remap`, the literal Table
 //! E3.6 constants), so the encode→decode round trip reconstructs the
 //! nearest representable level by construction.
 
@@ -334,7 +334,7 @@ fn mode_allowed(gaqmod: u8) -> &'static [u8] {
 /// Bit-count only — no codeword search — so it is cheap enough for
 /// the SNR-offset tuner's inner loop. The writer's emission consumes
 /// exactly `total_bits()` because the small-vs-escape decision here
-/// ([`scalar_bits`]) is the same expression [`quantise_scalar`] uses.
+/// (`scalar_bits`) is the same expression [`quantise_scalar`] uses.
 pub fn plan_aht_channel(hebap: &[u8], start: usize, end: usize, x: &[[f32; 6]]) -> AhtChannelPlan {
     let mut best: Option<AhtChannelPlan> = None;
     let max_mode: u8 = std::env::var("EAC3_AHT_MAX_GAQMOD")

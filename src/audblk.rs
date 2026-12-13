@@ -155,7 +155,7 @@ pub struct ChannelState {
     /// E-AC-3 spectral extension (§E.3.6): whether this channel
     /// regenerates high-frequency transform coefficients via SPX this
     /// block. Base AC-3 never sets this (no SPX in the base layer), so
-    /// the SPX synthesis step in [`dsp_block`] is a no-op for AC-3.
+    /// the SPX synthesis step in `dsp_block` is a no-op for AC-3.
     pub in_spx: bool,
     /// Per-band SPX coordinate `spxco[ch][bnd]` (§E.3.6.3). Persisted
     /// across blocks so a `spxcoe[ch] == 0` block can reuse the prior
@@ -322,9 +322,9 @@ pub struct Ac3State {
     pub cpl_endf_mant: usize, // 37 + 12*(cplendf+3)
     pub cpl_nsubbnd: usize,
     pub cpl_nbnd: usize,
-    /// cplbndstrc[sbnd], 1 when subband merges into previous band.
+    /// `cplbndstrc[sbnd]`, 1 when subband merges into previous band.
     pub cpl_bndstrc: [bool; 18],
-    /// cplco[ch][bnd] linear coupling coordinate.
+    /// `cplco[ch][bnd]` linear coupling coordinate.
     pub cpl_coord: [[f32; 18]; MAX_FBW],
     pub cpl_coord_valid: [bool; MAX_FBW],
     pub cpl_phsflg: [bool; 18],
@@ -353,7 +353,7 @@ pub struct Ac3State {
     /// Each fbw channel has its own segment list; index `MAX_FBW` is the
     /// coupling channel. `deltnseg` of 0 means no delta-band processing.
     /// State is initialized to all-zero at the top of every syncframe (§7.2.2.6
-    /// "initialize the cpldeltnseg and deltnseg[ch] delta bit allocation
+    /// "initialize the cpldeltnseg and `deltnseg[ch]` delta bit allocation
     /// variables to 0 at the beginning of each syncframe") and updated by the
     /// per-block parser when `deltbae[ch] == 1` (new info follows) or cleared
     /// when `deltbae[ch] == 2` (perform no delta alloc this block). When
@@ -370,7 +370,7 @@ pub struct Ac3State {
     pub tool_stats: ToolStats,
     // ---- E-AC-3 spectral extension region state (§E.3.6) ----
     /// Whether SPX is in use in the current block (`spxinu`). When false
-    /// the SPX synthesis step in [`dsp_block`] does nothing.
+    /// the SPX synthesis step in `dsp_block` does nothing.
     pub spx_in_use: bool,
     /// `spxstrtf` copy-start sub-band index → first copied tc# is
     /// `spx_bandtable(spxstrtf)`.
@@ -416,7 +416,7 @@ pub struct Ac3State {
     pub frame_counter: u64,
 
     /// E-AC-3 enhanced coupling (§E.3.5.5): when set, the §7.4 standard
-    /// decouple step in [`dsp_block`] is skipped because each coupled
+    /// decouple step in `dsp_block` is skipped because each coupled
     /// channel's transform coefficients in `channels[ch].coeffs` were
     /// already reconstructed from the enhanced-coupling carrier `Z[k]`
     /// (the §E.3.5.5.4 complex product) by the E-AC-3 dsp layer before
@@ -614,7 +614,7 @@ pub(crate) fn conceal_frame(state: &mut Ac3State, nfchans: usize, lfeon: bool, o
 ///
 /// Side-info capture mirrors `decode_frame`'s bit-cursor: after each
 /// block's side-info `parse_audblk_into` itself consumes the mantissa
-/// region via [`unpack_mantissas`], so the cursor naturally lands on
+/// region via `unpack_mantissas`, so the cursor naturally lands on
 /// block N+1's bits without a second walk here (a previous version
 /// double-consumed the mantissas, which made every block N>0 read its
 /// side-info bits from somewhere inside the previous block's mantissa

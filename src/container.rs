@@ -24,7 +24,7 @@
 //! packet boundary nearest `byte_offset = pts / samples_per_frame ×
 //! first_packet_bytes`, resynchronised on the next program-0 syncframe.
 //!
-//! [`probe`] requires the 0x0B77 syncword plus a valid header at offset
+//! [`probe`](crate::container::probe) requires the 0x0B77 syncword plus a valid header at offset
 //! 0 **and** at the frame boundary the first header announces.
 
 use std::io::{Seek, SeekFrom};

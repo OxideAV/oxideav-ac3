@@ -24,7 +24,7 @@
 //! * [`band_coord_targets`] — the §3.6.4.3 energy-matching coordinate
 //!   for each band: `spxco = rms(original HF band) /
 //!   (rms(translated band) · 32)`, using the *same* translation plan
-//!   the decoder executes ([`crate::audblk::spx_translation_plan`]).
+//!   the decoder executes (`crate::audblk::spx_translation_plan`).
 //! * [`quantise_coord`] / [`choose_mstrspxco`] — the §E.2.3.3.11-13
 //!   exponent / mantissa / master-coordinate quantiser, with
 //!   [`decode_coord`] as the exact decoder-side inverse for tests.

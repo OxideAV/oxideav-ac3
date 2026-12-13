@@ -525,14 +525,14 @@ pub struct Bsi {
     pub chanmap: Option<u16>,
     /// Annex E mixmdata mix levels (Table E1.2 §E.1.2.2). `Some` when
     /// `mixmdate == 1` AND the per-channel-presence guards in
-    /// [`parse_mixing_metadata`] fire (3 front channels for the LtRt/LoRo
+    /// `parse_mixing_metadata` fire (3 front channels for the LtRt/LoRo
     /// **center** codes, a surround channel for the **surround** codes);
     /// fields that the guard skips read back as `0xFF` so callers can
     /// distinguish "spec-absent" from a legitimate 0b000 code.
     ///
     /// The 3-bit codewords map to linear gains via the same Tables
     /// D2.3-D2.6 used by base AC-3's Annex D xbsi1 — Annex E §E.2.3.1.3-6
-    /// states "the value of [field] is the same as defined for AC-3
+    /// states "the value of \[field\] is the same as defined for AC-3
     /// in Annex D, §2.3.1.3 [-6]". Reuse of [`AnnexDMixLevels`] keeps a
     /// single source of truth.
     pub annex_e_mix_levels: Option<AnnexDMixLevels>,

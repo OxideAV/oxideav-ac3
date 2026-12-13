@@ -258,7 +258,7 @@ pub fn make_decoder_ltrt(params: &CodecParameters) -> Result<Box<dyn Decoder>> {
 /// Build an AC-3 / E-AC-3 decoder with an explicit §6.1.9 / §7.7 dynamic-
 /// range-control + §7.6 dialogue-normalisation configuration (see
 /// [`crate::drc::DrcSettings`]). Equivalent to [`make_decoder`] followed
-/// by [`Ac3Decoder::set_drc`], but returns the boxed trait object directly
+/// by `Ac3Decoder::set_drc`, but returns the boxed trait object directly
 /// so a registry consumer can request, e.g., heavy-compression "RF mode"
 /// output without down-casting.
 ///
