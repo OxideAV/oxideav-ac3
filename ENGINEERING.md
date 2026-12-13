@@ -586,6 +586,8 @@ let options = Eac3DecoderOptions::new().with_joc_layout(JocLayout::Surround714);
 let decoder = make_eac3_decoder_with_options(&params, &options)?;
 
 // Registry path: the same option in the parameter bag.
+let mut registry = oxideav_core::CodecRegistry::new();
+oxideav_ac3::register_codecs(&mut registry);
 let mut params = CodecParameters::audio(CodecId::new("eac3"));
 params.options.insert("joc_layout", "7.1.4");
 let decoder = registry.first_decoder(&params)?;
