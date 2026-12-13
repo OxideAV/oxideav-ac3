@@ -28,15 +28,12 @@
 //!   fixture starts here; a follow-up round can promote any that turn
 //!   out to round-trip cleanly.
 //!
-//! The current AC-3 decoder rejects E-AC-3 syncframes (BSI parser
-//! bails on `bsid > 10`); E-AC-3 fixtures are still wired in at
-//! `Tier::ReportOnly`, with the per-frame error count reported so a
-//! follow-up implementing the Annex E parser has a clear baseline.
-//!
-//! Note: `oxideav-ac3` is its own repository and `docs/` is checked
-//! into the workspace umbrella, not the standalone crate. When the
-//! fixtures are missing the test logs `skip <name>: missing ...` and
-//! returns success, so CI stays clean for both layouts.
+//! The corpus is optional and lives in the separate workspace docs checkout.
+//! Run all 18 comparisons and two framing checks explicitly with
+//! `cargo test -p oxideav-ac3 --test docs_corpus -- --ignored --nocapture`.
+//! Each passing `corpus_*` test counts one nonempty comparison. Missing,
+//! unreadable or malformed fixtures fail the requested check, even when
+//! the quality threshold is report-only.
 
 use std::fs;
 use std::path::PathBuf;
@@ -82,7 +79,7 @@ fn stream_sample_rate(data: &[u8]) -> Option<u32> {
 
 /// Locate `docs/audio/ac3/fixtures/<name>/`. Tests run with CWD at the
 /// crate root, so we walk two levels up to reach the workspace root.
-/// Standalone-repo CI checkouts skip gracefully (no `../../docs/`).
+/// Paths are relative to this crate in the workspace.
 fn fixture_dir(name: &str) -> PathBuf {
     PathBuf::from("../../docs/audio/ac3/fixtures").join(name)
 }
@@ -493,11 +490,13 @@ struct CorpusCase {
     channels: Option<u16>,
     /// Expected sample rate. None to skip.
     sample_rate: Option<u32>,
-    /// True if this fixture is E-AC-3 and the in-tree decoder is
-    /// expected to bail at BSI (bsid=16). The driver still records
-    /// the per-frame error count.
+    /// Whether this is an E-AC-3 stream.
     eac3: bool,
     tier: Tier,
+}
+
+fn read_fixture(path: &std::path::Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
 }
 
 fn evaluate(case: &CorpusCase) {
@@ -507,32 +506,11 @@ fn evaluate(case: &CorpusCase) {
     );
     let dir = fixture_dir(case.name);
     let input_path = dir.join(case.input_filename);
-    let input_bytes = match fs::read(&input_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("skip {}: missing {} ({e})", case.name, input_path.display());
-            return;
-        }
-    };
+    let input_bytes = read_fixture(&input_path);
     let expected_path = dir.join("expected.wav");
-    let expected_bytes = match fs::read(&expected_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!(
-                "skip {}: missing {} ({e})",
-                case.name,
-                expected_path.display()
-            );
-            return;
-        }
-    };
-    let refp = match parse_wav(&expected_bytes) {
-        Some(p) => p,
-        None => {
-            eprintln!("skip {}: expected.wav unparseable", case.name);
-            return;
-        }
-    };
+    let expected_bytes = read_fixture(&expected_path);
+    let refp = parse_wav(&expected_bytes)
+        .unwrap_or_else(|| panic!("invalid WAV fixture {}", expected_path.display()));
 
     let ours = decode_stream(&input_bytes);
     eprintln!(
@@ -549,73 +527,25 @@ fn evaluate(case: &CorpusCase) {
         eprintln!("{}: first decoder error: {err}", case.name);
     }
 
-    if let Some(want_ch) = case.channels
-        && refp.channels != want_ch
-    {
-        eprintln!(
-            "{}: WARN expected.wav says {} channels, case requested {}",
-            case.name, refp.channels, want_ch
-        );
+    if let Some(ch) = case.channels {
+        assert_eq!(refp.channels, ch, "{}: fixture channels", case.name);
     }
-    if let Some(want_sr) = case.sample_rate
-        && refp.sample_rate != want_sr
-    {
-        eprintln!(
-            "{}: WARN expected.wav sample rate {} != case-requested {}",
-            case.name, refp.sample_rate, want_sr
-        );
+    if let Some(sr) = case.sample_rate {
+        assert_eq!(refp.sample_rate, sr, "{}: fixture sample rate", case.name);
     }
-
-    if ours.frames_ok == 0 {
-        eprintln!(
-            "{}: no frames decoded — nothing to compare (typical for E-AC-3 against \
-             the AC-3-only decoder).",
-            case.name
-        );
-        match case.tier {
-            Tier::BitExact => {
-                panic!(
-                    "{}: BitExact requires successful decode; first_error={:?}",
-                    case.name, ours.first_error
-                );
-            }
-            Tier::MinPsnr(_) => {
-                panic!(
-                    "{}: MinPsnr requires successful decode; first_error={:?}",
-                    case.name, ours.first_error
-                );
-            }
-            Tier::ReportOnly => return,
-        }
-    }
-
-    eprintln!(
-        "{}: decoded ch={} sr={} samples={} ({} frames)",
+    assert!(
+        ours.frames_ok > 0,
+        "{}: no frames decoded: {:?}",
         case.name,
-        ours.channels,
-        ours.sample_rate,
-        ours.samples.len(),
-        ours.samples.len() / ours.channels.max(1) as usize,
+        ours.first_error
     );
-    if ours.channels != refp.channels {
-        eprintln!(
-            "{}: WARN channel-count mismatch (decoded {} vs reference {})",
-            case.name, ours.channels, refp.channels
-        );
-    }
-    if ours.sample_rate != refp.sample_rate {
-        eprintln!(
-            "{}: WARN sample-rate mismatch (decoded {} vs reference {})",
-            case.name, ours.sample_rate, refp.sample_rate
-        );
-    }
-
+    assert_eq!(ours.channels, refp.channels, "{}: channel count", case.name);
+    assert_eq!(
+        ours.sample_rate, refp.sample_rate,
+        "{}: sample rate",
+        case.name
+    );
     let stats = compare(&ours, &refp);
-    if stats.is_empty() {
-        eprintln!("{}: no overlapping channels to compare", case.name);
-        return;
-    }
-
     let mut total_exact = 0usize;
     let mut total_near = 0usize;
     let mut total_samples = 0usize;
@@ -644,6 +574,8 @@ fn evaluate(case: &CorpusCase) {
             max_err_overall = s.max_abs_err;
         }
     }
+    assert!(total_samples > 0, "{}: no samples compared", case.name);
+    eprintln!("{}: compared {total_samples} samples", case.name);
     let agg_pct = if total_samples > 0 {
         total_exact as f64 / total_samples as f64 * 100.0
     } else {
@@ -685,10 +617,11 @@ fn evaluate(case: &CorpusCase) {
 
 // ---------------------------------------------------------------------------
 // Per-fixture tests — every entry maps 1:1 to a directory under
-// docs/audio/ac3/fixtures/. All start `Tier::ReportOnly` per the brief.
+// docs/audio/ac3/fixtures/. Each case specifies its own quality tier.
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_ac3_2_1_48000_256kbps() {
     evaluate(&CorpusCase {
         name: "ac3-2-1-48000-256kbps",
@@ -704,6 +637,7 @@ fn corpus_ac3_2_1_48000_256kbps() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_ac3_3_0_48000() {
     evaluate(&CorpusCase {
         name: "ac3-3-0-48000",
@@ -717,6 +651,7 @@ fn corpus_ac3_3_0_48000() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_ac3_3_2_48000_384kbps() {
     evaluate(&CorpusCase {
         name: "ac3-3-2-48000-384kbps",
@@ -730,6 +665,7 @@ fn corpus_ac3_3_2_48000_384kbps() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_ac3_3_2_lfe_48000_448kbps() {
     evaluate(&CorpusCase {
         name: "ac3-3-2-lfe-48000-448kbps",
@@ -744,6 +680,7 @@ fn corpus_ac3_3_2_lfe_48000_448kbps() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_ac3_32000hz_stereo() {
     evaluate(&CorpusCase {
         name: "ac3-32000hz-stereo",
@@ -759,6 +696,7 @@ fn corpus_ac3_32000hz_stereo() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_ac3_44100hz_stereo() {
     evaluate(&CorpusCase {
         name: "ac3-44100hz-stereo",
@@ -772,6 +710,7 @@ fn corpus_ac3_44100hz_stereo() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_ac3_low_bitrate_32kbps_mono() {
     evaluate(&CorpusCase {
         name: "ac3-low-bitrate-32kbps-mono",
@@ -795,6 +734,7 @@ fn corpus_ac3_low_bitrate_32kbps_mono() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_ac3_mono_48000_96kbps() {
     evaluate(&CorpusCase {
         name: "ac3-mono-48000-96kbps",
@@ -810,6 +750,7 @@ fn corpus_ac3_mono_48000_96kbps() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_ac3_stereo_48000_192kbps() {
     evaluate(&CorpusCase {
         name: "ac3-stereo-48000-192kbps",
@@ -823,6 +764,7 @@ fn corpus_ac3_stereo_48000_192kbps() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_ac3_with_audprodie() {
     evaluate(&CorpusCase {
         name: "ac3-with-audprodie",
@@ -836,6 +778,7 @@ fn corpus_ac3_with_audprodie() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_ac3_with_dialnorm_set() {
     evaluate(&CorpusCase {
         name: "ac3-with-dialnorm-set",
@@ -849,13 +792,11 @@ fn corpus_ac3_with_dialnorm_set() {
 }
 
 // ---------------------------------------------------------------------------
-// E-AC-3 fixtures — the in-tree decoder rejects bsid > 10 (Annex E
-// Annex parser is a future task). Wired in at `Tier::ReportOnly` so the
-// per-frame error count is captured for the follow-up that adds
-// E-AC-3 decode.
+// E-AC-3 fixtures
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_eac3_256_coeff_block() {
     evaluate(&CorpusCase {
         name: "eac3-256-coeff-block",
@@ -870,6 +811,7 @@ fn corpus_eac3_256_coeff_block() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_eac3_5_1_48000_384kbps() {
     evaluate(&CorpusCase {
         name: "eac3-5.1-48000-384kbps",
@@ -884,6 +826,7 @@ fn corpus_eac3_5_1_48000_384kbps() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_eac3_5_1_side_768kbps() {
     evaluate(&CorpusCase {
         name: "eac3-5.1-side-768kbps",
@@ -900,6 +843,7 @@ fn corpus_eac3_5_1_side_768kbps() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_eac3_from_ac3_bitstream_recombination() {
     evaluate(&CorpusCase {
         name: "eac3-from-ac3-bitstream-recombination",
@@ -914,6 +858,7 @@ fn corpus_eac3_from_ac3_bitstream_recombination() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_eac3_low_bitrate_32kbps() {
     evaluate(&CorpusCase {
         name: "eac3-low-bitrate-32kbps",
@@ -931,6 +876,7 @@ fn corpus_eac3_low_bitrate_32kbps() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_eac3_low_rate_stereo_64kbps() {
     evaluate(&CorpusCase {
         name: "eac3-low-rate-stereo-64kbps",
@@ -947,6 +893,7 @@ fn corpus_eac3_low_rate_stereo_64kbps() {
 }
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn corpus_eac3_stereo_48000_192kbps() {
     evaluate(&CorpusCase {
         name: "eac3-stereo-48000-192kbps",
@@ -967,12 +914,10 @@ fn corpus_eac3_stereo_48000_192kbps() {
 // ---------------------------------------------------------------------------
 
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn syncframe_iter_matches_table_5_18_for_192kbps_48k_stereo() {
     let dir = fixture_dir("ac3-stereo-48000-192kbps");
-    let bytes = match fs::read(dir.join("input.ac3")) {
-        Ok(b) => b,
-        Err(_) => return,
-    };
+    let bytes = read_fixture(&dir.join("input.ac3"));
     // Per A/52 §5.4.1.4, frmsizecod=24 at fscod=0 ⇒ 384 words = 768
     // bytes. The fixture is 12288 bytes, so we expect exactly 16
     // syncframes, all 768 bytes long, all with bsid=8.
@@ -987,12 +932,10 @@ fn syncframe_iter_matches_table_5_18_for_192kbps_48k_stereo() {
 /// Sanity test for the E-AC-3 path of the iterator. The fixture is 12288
 /// bytes of 192 kbps E-AC-3; `frmsiz` = 383 ⇒ frame_size = 768 bytes.
 #[test]
+#[ignore = "requires the separate docs/audio/ac3/fixtures checkout"]
 fn syncframe_iter_handles_eac3_frmsiz_field() {
     let dir = fixture_dir("eac3-stereo-48000-192kbps");
-    let bytes = match fs::read(dir.join("input.eac3")) {
-        Ok(b) => b,
-        Err(_) => return,
-    };
+    let bytes = read_fixture(&dir.join("input.eac3"));
     let frms = iter_syncframes(&bytes);
     // Some of the AC-3 frmsizecod values DO accidentally produce a
     // valid `frame_length` for the leading bytes of an E-AC-3 frame
