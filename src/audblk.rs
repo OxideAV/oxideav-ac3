@@ -678,20 +678,27 @@ pub fn decode_frame(
     let nchans = bsi.nchans as usize; // output channel count (fbw + lfe)
     let nfchans = bsi.nfchans as usize;
 
+    // Set once a block fails to parse. The blocks of a syncframe are
+    // not delimited: after a failure the position of the next block is
+    // unknown, and anything read from there on would be decoded as if
+    // it were audio.
+    let mut lost = false;
     for blk in 0..BLOCKS_PER_FRAME {
         state.blkidx = blk;
-        // Tolerate bit-exhaustion in later blocks: if parsing or mantissa
-        // unpack runs out of bits, zero-fill this block's coefficients and
-        // keep going. This matches the spec's graceful-degradation
-        // guidance for corrupt streams and also compensates for the
-        // current bit-allocation approximation producing slightly more
-        // mantissas than the encoder actually wrote.
-        if parse_audblk(state, si, bsi, &mut br).is_err() {
+        // Tolerate a damaged block: zero-fill its coefficients — and
+        // those of the blocks after it — so the output decays through
+        // the overlap tail of the last good block.
+        lost = lost || parse_audblk(state, si, bsi, &mut br).is_err();
+        if lost {
             for ch in 0..MAX_CHANNELS {
                 for v in state.channels[ch].coeffs.iter_mut() {
                     *v = 0.0;
                 }
             }
+            // No coupling either: decoupling would put dither where the
+            // damaged block left a dither flag set (§7.3.4). The next
+            // frame's block 0 sends its own strategy.
+            state.cpl_in_use = false;
         }
         if debug_env("AC3_TRACE_BITPOS").is_some() {
             // Round-12 diagnostic: verify per-block bit-cursor lands inside

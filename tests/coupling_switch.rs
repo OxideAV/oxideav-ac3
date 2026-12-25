@@ -76,6 +76,8 @@ struct Blk {
     /// A coupling strategy of a coded 2/0 frame normally has phase
     /// flags in use; this one sends `phsflginu = 0`.
     no_phase: bool,
+    /// Send the reserved `chbwcod` 63 (the block cannot be parsed).
+    bad_chbwcod: bool,
 }
 
 const REUSE: Blk = Blk {
@@ -83,6 +85,7 @@ const REUSE: Blk = Blk {
     dynrng: None,
     dynrng2: None,
     no_phase: false,
+    bad_chbwcod: false,
 };
 
 fn strat(on: bool) -> Blk {
@@ -258,7 +261,7 @@ fn write(blocks: &[Blk], mant: &[Mantissas], cfg: Cfg, csnroffst: u32) -> (Vec<u
         w.put(u32::from(new_exps), 2);
         w.put(u32::from(new_exps), 2);
         if new_exps && !cplinu {
-            w.put(CHBWCOD, 6);
+            w.put(if spec.bad_chbwcod { 63 } else { CHBWCOD }, 6);
             w.put(CHBWCOD, 6);
         }
         let group = |i: usize| if cfg.coded { GROUPS[i % 3] } else { GROUPS[0] };
@@ -346,7 +349,7 @@ fn mantissas(prefix: &[u8], seed: &mut u32) -> Mantissas {
     for ch in 0..2 {
         let chan = &state.channels[ch];
         baps.extend_from_slice(&chan.bap[..chan.end_mant]);
-        if state.cpl_in_use && chan.in_coupling && !coupling_sent {
+        if chan.in_coupling && !coupling_sent {
             let cpl = &state.channels[audblk::MAX_FBW];
             baps.extend_from_slice(&cpl.bap[state.cpl_begf_mant..state.cpl_endf_mant]);
             coupling_sent = true;
@@ -937,4 +940,37 @@ fn phase_flags_stop_with_a_strategy_that_does_not_use_them() {
     );
     let snr = snr_db(&never_flags[span.clone()], &after_flags[span]);
     assert!(snr > 100.0, "stale phase flags applied: {snr:.1} dB");
+}
+
+/// The blocks of a syncframe are not delimited, so a block that fails
+/// to parse takes the rest of the frame with it: nothing after it is
+/// decoded from a position that is no longer known. Block 2 carries a
+/// `chbwcod` above 60 (§5.4.3.24); it plays out the overlap tail of
+/// block 1 and the frame is silent from block 3 on.
+#[test]
+fn nothing_is_decoded_after_a_block_that_fails_to_parse() {
+    let cfg = Cfg {
+        acmod: 2,
+        coded: true,
+    };
+    let (on, off) = (strat(true), strat(false));
+    let broken = Blk {
+        bad_chbwcod: true,
+        ..off
+    };
+    let bad = frame([on, REUSE, broken, on, off, on], cfg);
+    let side = side_info(&bad);
+    assert!(side[0].cplstre && side[0].cplinu);
+    assert_eq!(side[2], audblk::AudBlkSideInfo::default(), "block 2 parsed");
+    let pcm = decode(&[bad]);
+    let block = |k: usize| &pcm[k * BLOCK * 2..(k + 1) * BLOCK * 2];
+    assert!(peak_of(block(1)) > 0.01, "block 1 is silent");
+    assert!(peak_of(block(2)) > 0.001, "block 2 lacks the overlap tail");
+    for k in 3..BLOCKS {
+        assert_eq!(peak_of(block(k)), 0.0, "block {k} after the lost block");
+    }
+}
+
+fn peak_of(x: &[f32]) -> f32 {
+    x.iter().fold(0f32, |m, v| m.max(v.abs()))
 }

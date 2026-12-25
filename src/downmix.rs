@@ -414,11 +414,12 @@ impl Downmix {
                 out.out_coeffs[1][2] = 1.0;
             }
             1 => {
-                // 1/0 — pure center → both outputs get the C gain
-                // (default -3 dB = 0.707). Symmetric with the LoRo case
-                // (no surround sign play).
-                out.out_coeffs[0][1] = c;
-                out.out_coeffs[1][1] = c;
+                // 1/0 — §7.8.1: the single channel goes to both outputs
+                // at -3 dB, as in the LoRo case. That figure is not the
+                // centre mix level: an Annex D `ltrtcmixlev` weighs a
+                // centre against a front pair, and there is none here.
+                out.out_coeffs[0][1] = 0.707;
+                out.out_coeffs[1][1] = 0.707;
             }
             2 => {
                 // 2/0 — pass through. No surround to matrix-encode.
@@ -1265,6 +1266,24 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// A 1/0 source goes to two outputs at -3 dB (§7.8.1) whatever
+    /// centre mix level an Annex D `xbsi1` carries.
+    #[test]
+    fn mono_source_ignores_centre_mix_levels() {
+        use crate::bsi::AnnexDMixLevels;
+        let mix = AnnexDMixLevels {
+            ltrtcmixlev: 0b000,
+            ltrtsurmixlev: 0b100,
+            lorocmixlev: 0b000,
+            lorosurmixlev: 0b100,
+        };
+        for mode in [DownmixMode::Stereo, DownmixMode::StereoLtRt] {
+            let d = Downmix::from_eac3_fields(1, 1, 1, false, Some(mix), mode);
+            assert_eq!(d.out_coeffs[0], [0.0, 0.707, 0.0, 0.0, 0.0], "{mode:?}");
+            assert_eq!(d.out_coeffs[1], [0.0, 0.707, 0.0, 0.0, 0.0], "{mode:?}");
         }
     }
 
