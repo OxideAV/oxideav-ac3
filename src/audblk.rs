@@ -783,13 +783,13 @@ pub(crate) fn parse_audblk_into(
         let dynrng = br.read_u32(8)? as u8;
         side.dynrng = dynrng;
         let g = state.drc.resolve_block_gain(dynrng, compr_ch1);
-        set_program_dynrng(state, nfchans, bsi.lfeon, g);
+        set_program_dynrng(state, acmod, nfchans, bsi.lfeon, g);
     } else if blk == 0 {
         // §7.7.1.2 — block 0 with no dynrng word uses '0000 0000' (0 dB).
         // In RF mode that 0 dB dynrng still yields to the frame's compr
         // word, so route the block-0 default through the same resolver.
         let g = state.drc.resolve_block_gain(0x00, compr_ch1);
-        set_program_dynrng(state, nfchans, bsi.lfeon, g);
+        set_program_dynrng(state, acmod, nfchans, bsi.lfeon, g);
     }
     // §5.4.3.5 dynrng2e — dual-mono ch2 dynamic-range present (1 bit),
     // §5.4.3.6 dynrng2 — dual-mono ch2 dynamic-range word (8 bits).
@@ -867,6 +867,16 @@ pub(crate) fn parse_audblk_into(
                 }
             }
             state.cpl_nbnd = n;
+        } else {
+            // §5.4.3.9: `chincpl[ch]` is only transmitted when coupling
+            // is in use; with `cplinu = 0` no channel is coupled. The
+            // membership of an earlier block (or frame) must not
+            // survive, or §5.4.3.24 `chbwcod[ch]` is skipped below and
+            // the rest of the frame is read out of step.
+            for ch in 0..MAX_FBW {
+                state.channels[ch].in_coupling = false;
+            }
+            state.phsflginu = false;
         }
     }
 
@@ -1449,8 +1459,19 @@ pub(crate) fn decode_exponents(
 /// (`MAX_FBW + 1`). §5.4.3.4 / §6.1.9 scale "the reproduced audio" of
 /// the block as a whole; only 1+1 mode (acmod 0) overrides Ch2 with
 /// `dynrng2` afterwards.
-pub(crate) fn set_program_dynrng(state: &mut Ac3State, nfchans: usize, lfeon: bool, gain: f32) {
+pub(crate) fn set_program_dynrng(
+    state: &mut Ac3State,
+    acmod: u8,
+    nfchans: usize,
+    lfeon: bool,
+    gain: f32,
+) {
     for ch in (0..nfchans).chain(lfeon.then_some(MAX_FBW + 1)) {
+        // §7.7.1.2: in 1+1 mode `dynrng` is Ch1's word; Ch2 keeps the
+        // gain of its own `dynrng2` until that word is sent again.
+        if acmod == 0 && ch == 1 {
+            continue;
+        }
         state.channels[ch].dynrng = gain;
     }
 }
@@ -2638,7 +2659,10 @@ pub(crate) fn dsp_block(state: &mut Ac3State, _si: &SyncInfo, bsi: &Bsi) {
                     };
                     let mut v = cpl_val * coord;
                     // phase flag for right channel in 2/0.
-                    if acmod == 0x2 && ch == 1 && state.cpl_phsflg[band] {
+                    // §7.4.3 — only while the strategy has them in use
+                    // (`phsflginu`); flags left by an earlier strategy
+                    // are not applied.
+                    if acmod == 0x2 && ch == 1 && state.phsflginu && state.cpl_phsflg[band] {
                         v = -v;
                     }
                     state.channels[ch].coeffs[bin] = v;
@@ -2673,9 +2697,12 @@ pub(crate) fn dsp_block(state: &mut Ac3State, _si: &SyncInfo, bsi: &Bsi) {
     for ch in (0..nfchans).chain(bsi.lfeon.then_some(MAX_FBW + 1)) {
         let g = state.channels[ch].dynrng;
         if (g - 1.0).abs() > 1e-6 {
-            let end = state.channels[ch].end_mant;
-            for bin in 0..end {
-                state.channels[ch].coeffs[bin] *= g;
+            // Every coefficient of the channel: `end_mant` only bounds
+            // the mantissas the channel codes itself, and a coupled
+            // channel's spectrum continues above it with the bins taken
+            // from the coupling channel (§7.4).
+            for v in state.channels[ch].coeffs.iter_mut() {
+                *v *= g;
             }
         }
     }
