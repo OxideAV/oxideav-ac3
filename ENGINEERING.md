@@ -66,8 +66,21 @@ slice of §5..§7 (base AC-3) or §E (E-AC-3):
   the AC-3 and E-AC-3 paths. The resolved block gain scales every
   reproduced channel including the LFE (§5.4.3.4 / §6.1.9; only 1+1
   mode splits the program into `dynrng` / `dynrng2`), pinned by
-  `tests/dynrng_lfe.rs` against Table 7.29.
-- Downmix (§7.8) — LoRo and LtRt 2-channel.
+  `tests/dynrng_lfe.rs` against Table 7.29. It covers a coupled
+  channel's whole spectrum — the bins taken from the coupling channel,
+  enhanced coupling and spectral extension included
+  (`tests/dynrng_coupled.rs`).
+- Per-block coupling state (§5.4.3.7-18): a strategy with `cplinu = 0`
+  takes every channel out of coupling, phase flags apply only while
+  `phsflginu` is set. `tests/coupling_switch.rs` writes frames that
+  switch coupling within and between frames field by field, with coded
+  mantissas, and compares the decode with a black-box decoder. A block
+  that fails to parse silences the rest of its frame.
+- Downmix (§7.8) — LoRo and LtRt 2-channel, and mono. A request for one
+  or two channels (`CodecParameters::channels`) is answered with that
+  many from every source layout: two from a 1/0 stream are the centre
+  at −3 dB in both, two from a 2/0 + LFE stream are the front pair
+  (`tests/output_layouts.rs`). Other counts leave the source layout.
 - Bitstream → WAV channel reorder for multichannel layouts.
 - Output format: interleaved S16LE by default; a decoder built with
   `CodecParameters::sample_format = Some(SampleFormat::F32)` emits the

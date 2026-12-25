@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   LoRo and LtRt matrices (#22).
 - Decoder: two channels requested from a 2/0 + LFE stream are the front
   pair; the LFE channel used to be passed through as a third channel.
+- AC-3 decoder: after a block that fails to parse, the rest of the
+  syncframe is silent instead of being decoded from a bit position that
+  is no longer known.
+- Decoder: a 1/0 source reaches the LtRt pair at −3 dB (§7.8.1) whatever
+  Annex D centre mix level the stream carries.
 
 ### Added
 
