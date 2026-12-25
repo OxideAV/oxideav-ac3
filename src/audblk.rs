@@ -2654,7 +2654,12 @@ pub(crate) fn dsp_block(state: &mut Ac3State, _si: &SyncInfo, bsi: &Bsi) {
             let dith = state.channels[ch].dithflag;
             for sbnd_off in 0..nsub {
                 let band = sbnd2bnd[sbnd_off];
-                let coord = state.cpl_coord[ch][band] * 8.0;
+                // The band's coordinate, negated by the phase flag for
+                // the right channel in 2/0 (§7.4.3) — only while the
+                // strategy has phase flags in use (`phsflginu`); flags
+                // left by an earlier strategy are not applied.
+                let invert = acmod == 0x2 && ch == 1 && state.phsflginu && state.cpl_phsflg[band];
+                let coord = state.cpl_coord[ch][band] * if invert { -8.0 } else { 8.0 };
                 let base = start + sbnd_off * 12;
                 let limit = (base + 12).min(end);
                 for bin in base..limit {
@@ -2664,15 +2669,7 @@ pub(crate) fn dsp_block(state: &mut Ac3State, _si: &SyncInfo, bsi: &Bsi) {
                     } else {
                         state.channels[cpl_ch].coeffs[bin]
                     };
-                    let mut v = cpl_val * coord;
-                    // phase flag for right channel in 2/0.
-                    // §7.4.3 — only while the strategy has them in use
-                    // (`phsflginu`); flags left by an earlier strategy
-                    // are not applied.
-                    if acmod == 0x2 && ch == 1 && state.phsflginu && state.cpl_phsflg[band] {
-                        v = -v;
-                    }
-                    state.channels[ch].coeffs[bin] = v;
+                    state.channels[ch].coeffs[bin] = cpl_val * coord;
                 }
             }
         }
