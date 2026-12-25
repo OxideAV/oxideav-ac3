@@ -387,7 +387,7 @@ fn stereo_from_a_mono_stream_is_the_centre_in_both_channels() {
         assert_eq!((one, two), (1, 2));
         assert_eq!(stereo.len(), mono.len() * 2);
         assert!(peak(&mono) > 0.2);
-        for (m, s) in mono.iter().zip(stereo.chunks_exact(2)) {
+        for (m, s) in mono.iter().zip(stereo.as_chunks::<2>().0) {
             assert!((s[0] - 0.707 * m).abs() < 1e-6 && s[0] == s[1]);
         }
     }

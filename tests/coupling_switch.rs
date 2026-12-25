@@ -35,7 +35,7 @@ struct Bits {
 impl Bits {
     fn put(&mut self, value: u32, width: usize) {
         for i in (0..width).rev() {
-            if self.nbits % 8 == 0 {
+            if self.nbits.is_multiple_of(8) {
                 self.bytes.push(0);
             }
             if (value >> i) & 1 != 0 {
@@ -494,10 +494,12 @@ fn decode(frames: &[Vec<u8>]) -> Vec<f32> {
 
 /// RMS of each 256-sample block of each channel, in dB re full scale.
 fn block_levels(pcm: &[f32]) -> Vec<[f64; 2]> {
-    pcm.chunks_exact(BLOCK * 2)
+    pcm.as_chunks::<{ BLOCK * 2 }>()
+        .0
+        .iter()
         .map(|blk| {
             let mut acc = [0f64; 2];
-            for s in blk.chunks_exact(2) {
+            for s in blk.as_chunks::<2>().0 {
                 acc[0] += f64::from(s[0]) * f64::from(s[0]);
                 acc[1] += f64::from(s[1]) * f64::from(s[1]);
             }
@@ -561,7 +563,7 @@ fn coupling_switched_off_inside_a_frame_keeps_the_frame_aligned() {
     // The first frame's first block rises from an empty overlap tail and
     // a block after a switch overlaps the other kind: judge the second
     // block of each run (1, 3 and 5), from the second frame on.
-    for frame_levels in levels.chunks_exact(BLOCKS).skip(1) {
+    for frame_levels in levels.as_chunks::<BLOCKS>().0.iter().skip(1) {
         for (blk, want) in [(1, cpl), (3, unc), (5, cpl)] {
             for ch in 0..2 {
                 let got = frame_levels[blk][ch];
@@ -657,8 +659,10 @@ fn ffmpeg_decode(tag: &str, es: &[u8]) -> Option<Vec<f32>> {
     }
     Some(
         out.stdout
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect(),
     )
 }
@@ -695,7 +699,7 @@ fn switching_stream_levels_match_ffmpeg() {
         // gain word, the stream start) are noise bursts of mixed level;
         // the remaining blocks are stationary.
         let blk = i % BLOCKS;
-        if blk % 2 == 0 {
+        if blk.is_multiple_of(2) {
             continue;
         }
         for ch in 0..2 {
@@ -777,12 +781,10 @@ fn coded_frames_stay_aligned_through_every_switch() {
     assert_eq!(frames.len(), expected.len());
     for (i, (f, want)) in frames.iter().zip(expected).enumerate() {
         let side = side_info(f);
-        let mut cplinu = false;
         for (blk, s) in side.iter().enumerate() {
             assert_eq!(s.cplstre, want[blk].is_some(), "block {blk} cplstre");
             if let Some(on) = want[blk] {
                 assert_eq!(s.cplinu, on, "block {blk} cplinu");
-                cplinu = on;
                 assert_eq!(s.chexpstr[..2], [1, 1]);
                 assert_eq!(s.cplexpstr, u8::from(on));
                 assert!(s.rematstr);
@@ -798,16 +800,14 @@ fn coded_frames_stay_aligned_through_every_switch() {
             assert_eq!(s.baie, blk == 0);
             assert_eq!(s.snroffste, want[blk].is_some());
             assert!(!s.skiple && !s.deltbaie && !s.blksw[0] && !s.dithflag[0]);
-            let _ = cplinu;
         }
     }
     let levels = block_levels(&decode(&frames));
     for (i, l) in levels.iter().enumerate() {
-        for ch in 0..2 {
+        for (ch, level) in l.iter().enumerate() {
             assert!(
-                (-70.0..-6.0).contains(&l[ch]),
-                "block {i} ch {ch} at {:.1} dB",
-                l[ch]
+                (-70.0..-6.0).contains(level),
+                "block {i} ch {ch} at {level:.1} dB"
             );
         }
     }
@@ -857,8 +857,10 @@ fn dual_mono_dynrng_leaves_the_second_channel_gain_alone() {
         .fold(0f32, |m, v| m.max(v.abs()));
     assert!(peak > 0.01, "silent decode");
     for (i, (r, g)) in reference[span.clone()]
-        .chunks_exact(2)
-        .zip(gained[span].chunks_exact(2))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(gained[span].as_chunks::<2>().0)
         .enumerate()
     {
         assert!(
