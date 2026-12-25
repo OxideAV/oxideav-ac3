@@ -34,6 +34,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The syncframe of #21 as a regression fixture (`tests/issue21_frame.rs`)
+  with the black-box reference decode: every block within the dither
+  of the reference; the right channel of the one block where only the
+  left channel is block-switched matches the reference once the left
+  channel's overlap tail is substituted for its own, which is what the
+  reference decoder did there. A channel's decode is checked to be
+  bit-identical whatever the other channel's block switch.
+
 - `DownmixMode::resolve_for_source`, which also takes the source's total
   channel count so a one- or two-channel request is always answered
   with that many channels.
