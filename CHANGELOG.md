@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- AC-3 decoder: a coupling strategy with `cplinu = 0` now takes every
+  channel out of coupling (§5.4.3.8-9). The membership of an earlier
+  block or frame used to survive, `chbwcod` was then not read, and the
+  rest of the frame was parsed out of step — far past full scale on
+  streams that switch coupling off between blocks (#23, #21).
+- Decoders: the `dynrng` gain scales the whole spectrum of a coupled
+  channel, including the bins it takes from the coupling channel
+  (§7.7.1.2); it stopped at the coupling begin frequency.
+- Decoders: coupling phase flags are applied only while the current
+  strategy has them in use (`phsflginu`, §5.4.3.10).
+- Decoders: in 1+1 mode a block that sends `dynrng` without `dynrng2`
+  leaves the second channel at the gain of its own word (§7.7.1.2).
+- Decoder: two channels requested from a mono (1/0) stream are the
+  centre at −3 dB in both outputs (§7.8.1) instead of silence, in the
+  LoRo and LtRt matrices (#22).
+- Decoder: two channels requested from a 2/0 + LFE stream are the front
+  pair; the LFE channel used to be passed through as a third channel.
+
+### Added
+
+- `DownmixMode::resolve_for_source`, which also takes the source's total
+  channel count so a one- or two-channel request is always answered
+  with that many channels.
+
 ## [0.0.13](https://github.com/OxideAV/oxideav-ac3/compare/v0.0.12...v0.0.13) - 2026-12-13
 
 ### Other

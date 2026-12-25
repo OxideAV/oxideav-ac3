@@ -76,6 +76,29 @@ impl DownmixMode {
             _ => Self::Passthrough,
         }
     }
+
+    /// [`Self::resolve`] with the source's total channel count
+    /// (`source_nchans`, LFE and any extension channels included) taken
+    /// into account, so that a request for one or two channels is
+    /// answered with exactly that many:
+    ///
+    /// * two channels from a two-front-channel source that also carries
+    ///   an LFE (or extension) channel resolves to [`Self::Stereo`] —
+    ///   the front pair alone, the LFE left out as in every other
+    ///   downmix (§7.8) — where [`Self::resolve`] passes all of the
+    ///   source channels through;
+    /// * one channel from a plain 1/0 source is a pass-through.
+    pub fn resolve_for_source(
+        requested: Option<u16>,
+        source_nfchans: u8,
+        source_nchans: u16,
+    ) -> Self {
+        match Self::resolve(requested, source_nfchans) {
+            Self::Passthrough if requested == Some(2) && source_nchans != 2 => Self::Stereo,
+            Self::Mono if source_nfchans == 1 && source_nchans == 1 => Self::Passthrough,
+            mode => mode,
+        }
+    }
 }
 
 /// Pre-computed per-channel coefficients for one syncframe. The source
@@ -294,8 +317,10 @@ impl Downmix {
                 // §7.8.1 `output_nfront == 2` path with `input_nfront==1`:
                 //   mix center into left with –3 dB
                 //   mix center into right with –3 dB
-                out.out_coeffs[0][0] = 0.707;
-                out.out_coeffs[1][0] = 0.707;
+                // The single channel is the centre: slot 1 of the
+                // `[L, C, R, Ls/S, Rs]` layout.
+                out.out_coeffs[0][1] = 0.707;
+                out.out_coeffs[1][1] = 0.707;
             }
             2 => {
                 // 2/0 — pass through. L at slot 0, R at slot 2 per
@@ -392,8 +417,8 @@ impl Downmix {
                 // 1/0 — pure center → both outputs get the C gain
                 // (default -3 dB = 0.707). Symmetric with the LoRo case
                 // (no surround sign play).
-                out.out_coeffs[0][0] = c;
-                out.out_coeffs[1][0] = c;
+                out.out_coeffs[0][1] = c;
+                out.out_coeffs[1][1] = c;
             }
             2 => {
                 // 2/0 — pass through. No surround to matrix-encode.
@@ -1150,5 +1175,121 @@ mod tests {
             "Eac3 LoRo C weight: want 0.3694, got {}",
             c
         );
+    }
+
+    /// Every source layout through every target: the matrix applied to
+    /// the decoder's channels (in Table 5.8 order) is the §7.8.2
+    /// equation for that layout, attenuated so no output's coefficients
+    /// sum past 1. Each source channel carries its own constant, so a
+    /// channel routed to the wrong place — or to nowhere — shows.
+    #[test]
+    fn every_acmod_and_target_follows_the_downmix_equations() {
+        const CLEV: f32 = 0.707; // cmixlev code 0
+        const SLEV: f32 = 0.5; // surmixlev code 1
+        // Source channel values by role.
+        let (l, c, r, ls, rs) = (0.11f32, 0.23, 0.37, 0.53, 0.71);
+        for acmod in 0u8..=7 {
+            // The decoder's channel order for this acmod (Table 5.8) and
+            // each role's value (absent roles are zero).
+            let order: &[f32] = match acmod {
+                0 => &[l, r],            // Ch1, Ch2
+                1 => &[c],               // C
+                2 => &[l, r],            // L, R
+                3 => &[l, c, r],         // L, C, R
+                4 => &[l, r, ls],        // L, R, S
+                5 => &[l, c, r, ls],     // L, C, R, S
+                6 => &[l, r, ls, rs],    // L, R, Ls, Rs
+                _ => &[l, c, r, ls, rs], // L, C, R, Ls, Rs
+            };
+            let has_c = acmod & 1 != 0 && acmod != 1;
+            let one_sur = acmod == 4 || acmod == 5;
+            let two_sur = acmod >= 6;
+            let cv = if has_c { c } else { 0.0 };
+            // Rows of (coefficient, value); a row is normalised by the
+            // sum of its coefficients' magnitudes when that exceeds 1.
+            let eval = |row: &[(f32, f32)]| {
+                let sum: f32 = row.iter().map(|(k, _)| k.abs()).sum();
+                let acc: f32 = row.iter().map(|(k, v)| k * v).sum();
+                if sum > 1.0 { acc / sum } else { acc }
+            };
+            let present = |on: bool, k: f32| if on { k } else { 0.0 };
+            let (loro, ltrt, mono): ([f32; 2], [f32; 2], f32) = match acmod {
+                0 => ([l, r], [l, r], 0.5 * l + 0.5 * r),
+                1 => ([0.707 * c; 2], [0.707 * c; 2], c),
+                _ => {
+                    let kc = present(has_c, CLEV);
+                    let k2 = present(two_sur, SLEV);
+                    let k1 = present(one_sur, 0.7 * SLEV);
+                    let lo = eval(&[(1.0, l), (kc, cv), (k2, ls), (k1, ls)]);
+                    let ro = eval(&[(1.0, r), (kc, cv), (k2, rs), (k1, ls)]);
+                    let tc = present(has_c, 0.707);
+                    let t2 = present(two_sur, 0.707);
+                    let t1 = present(one_sur, 0.707);
+                    let lt = eval(&[(1.0, l), (tc, cv), (-t2, ls), (-t2, rs), (-t1, ls)]);
+                    let rt = eval(&[(1.0, r), (tc, cv), (t2, ls), (t2, rs), (t1, ls)]);
+                    let m = eval(&[
+                        (1.0, l),
+                        (1.0, r),
+                        (2.0 * kc, cv),
+                        (k2, ls),
+                        (k2, rs),
+                        (present(one_sur, 1.4 * SLEV), ls),
+                    ]);
+                    ([lo, ro], [lt, rt], m)
+                }
+            };
+
+            let mut src = [[0.0f32; 256]; 5];
+            for (ch, v) in order.iter().enumerate() {
+                src[ch] = [*v; 256];
+            }
+            for lfeon in [false, true] {
+                let bsi = fake_bsi(acmod, 0, 1, lfeon);
+                for (mode, want) in [
+                    (DownmixMode::Stereo, &loro[..]),
+                    (DownmixMode::StereoLtRt, &ltrt[..]),
+                    (DownmixMode::Mono, std::slice::from_ref(&mono)),
+                ] {
+                    let d = Downmix::from_bsi(&bsi, mode);
+                    assert_eq!(d.output_channels() as usize, want.len());
+                    let mut dst = vec![f32::NAN; 256 * want.len()];
+                    d.apply(&src, 256, &mut dst);
+                    for (n, frame) in dst.chunks_exact(want.len()).enumerate() {
+                        for (o, (got, exp)) in frame.iter().zip(want).enumerate() {
+                            assert!(
+                                (got - exp).abs() < 1e-5,
+                                "acmod {acmod} lfe {lfeon} {mode:?} out {o} sample {n}: \
+                                 got {got}, expected {exp}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A request for one or two channels is answered with that many,
+    /// whatever the source carries beside its front channels.
+    #[test]
+    fn resolve_for_source_never_passes_extra_channels_through() {
+        use DownmixMode::*;
+        let r = DownmixMode::resolve_for_source;
+        // 2/0 and 1+1: the pair as it is; with an LFE, the pair alone.
+        assert_eq!(r(Some(2), 2, 2), Passthrough);
+        assert_eq!(r(Some(2), 2, 3), Stereo);
+        // 1/0: both outputs from the centre.
+        assert_eq!(r(Some(2), 1, 1), Stereo);
+        assert_eq!(r(Some(2), 1, 2), Stereo);
+        assert_eq!(r(Some(1), 1, 1), Passthrough);
+        assert_eq!(r(Some(1), 1, 2), Mono);
+        assert_eq!(r(Some(1), 2, 2), Mono);
+        for nfchans in 3..=5u8 {
+            for lfe in 0..=1u16 {
+                assert_eq!(r(Some(2), nfchans, u16::from(nfchans) + lfe), Stereo);
+                assert_eq!(r(Some(1), nfchans, u16::from(nfchans) + lfe), Mono);
+            }
+        }
+        assert_eq!(r(None, 5, 6), Passthrough);
+        assert_eq!(r(Some(6), 5, 6), Passthrough);
     }
 }

@@ -602,7 +602,8 @@ impl Ac3Decoder {
         // an Eac3 5.1 stream has nfchans=5 and resolves to Stereo /
         // StereoLtRt / Mono just like AC-3 does.
         let dmx_mode = {
-            let base = DownmixMode::resolve(self.requested_channels, decoded.nfchans);
+            let base =
+                DownmixMode::resolve_for_source(self.requested_channels, decoded.nfchans, channels);
             if self.prefer_ltrt && matches!(base, DownmixMode::Stereo) {
                 DownmixMode::StereoLtRt
             } else {
@@ -914,7 +915,8 @@ impl Ac3Decoder {
         //    §7.8.2 explicitly notes "if the LtRt downmix is combined
         //    to mono, the surround information will be lost").
         let dmx_mode = {
-            let base = DownmixMode::resolve(self.requested_channels, bsi.nfchans);
+            let base =
+                DownmixMode::resolve_for_source(self.requested_channels, bsi.nfchans, src_channels);
             if self.prefer_ltrt && matches!(base, DownmixMode::Stereo) {
                 DownmixMode::StereoLtRt
             } else {
