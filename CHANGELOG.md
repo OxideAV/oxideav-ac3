@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.14](https://github.com/OxideAV/oxideav-ac3/compare/v0.0.13...v0.0.14) - 2026-12-25
+
+### Other
+
+- the frame of issue 21 as a fixture; channels block-switch independently
+- phase flag folded into the band's coupling coordinate
+- fixed-size chunk iteration in the new layout and coupling tests
+- per-block coupling state, gain coverage and requested channel counts
+- dynrng gain is exact over coupled, enhanced-coupled and extended bins
+- nothing is decoded after a block that fails to parse; a 1/0 source reaches LtRt at -3 dB
+- stereo from a mono stream is the centre in both channels; a two-channel request drops the LFE
+- coupling switched off leaves no channel coupled; dynrng over the coupled bins; phase flags and 1+1 gain words
+
 ### Fixed
 
 - AC-3 decoder: a coupling strategy with `cplinu = 0` now takes every
