@@ -33,7 +33,7 @@ fn main() -> std::io::Result<()> {
 
 ```toml
 [dependencies]
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 oxideav-ac3 = "0.0.12"
 ```
 
