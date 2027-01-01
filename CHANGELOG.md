@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.16](https://github.com/OxideAV/oxideav-ac3/compare/v0.0.15...v0.0.16) - 2027-01-01
+
+### Other
+
+- simplify intra-doc links for warning-free rustdoc builds
+
 ## [0.0.15](https://github.com/OxideAV/oxideav-ac3/compare/v0.0.14...v0.0.15) - 2026-12-27
 
 ### Other
